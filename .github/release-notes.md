@@ -1,57 +1,44 @@
 ## فارسی
 
-**1.0.0** — اولین انتشار عمومی هم‌آوا (HamAva): دوبله زنده صدا در اندروید با هوش مصنوعی، تفکیک اختصاصی کافه بازار و مایکت، تور آموزشی تعاملی، پشتیبانی کامل از تم روز و شب، و کارت‌های فشرده باتم‌شیت.
+**1.2.0** — صدای بدون تداخل، اتصال مطمئن‌تر، مدل جدید و زیرنویس زنده
 
-**قابلیت‌های کلیدی نسخه اول:**
-- 🎙️ **دوبله بلادرنگ و فوق‌سریع (Real-Time Live Dubbing):**
-  - دوبله آنی صدای سیستم (ویدیوها، فیلم‌ها، پادکست‌ها) و صدای محیط (میکروفون) بر بستر Google Gemini Live API با پروتکل دوطرفه WebSocket.
-- 🏪 **تفکیک رسمی نسخه‌های کافه بازار و مایکت (Dual Market Builds):**
-  - ساخت دو نسخه مجزا و رسمی برای **کافه بازار** و **مایکت** با رعایت کامل مقررات مارکت‌ها و عدم تداخل لینک‌های فروشگاه‌های رقیب.
-  - یکپارچگی ۱۰۰٪ شناسه پکیج (`com.afrouzi.hamava`)، کلید امضا و کد نسخه.
-- 🎓 **تور راهنمای تعاملی درون‌برنامه (App Product Tour Onboarding):**
-  - راهنمای ۵ مرحله‌ای تصویری و زیبا در اولین اجرای برنامه جهت آشنایی با امکانات اصلی، منبع ورودی، تنظیمات صدا و لحن و حریم خصوصی.
-- 📱 **صدای سیستم به عنوان منبع پیش‌فرض (System Audio):**
-  - اولویت‌بندی صدای داخلی گوشی به عنوان گزینه پیش‌فرض برای دوبله مستقیم فیلم‌ها و ویدیوها بدون تداخل صدای محیطی.
-- 🎨 **رابط کاربری مدرن Material 3 و باتم‌شیت‌ها:**
-  - کارت‌های تک‌ردیفه متقارن برای انتخاب زبان، صدای گوینده و لحن ترجمه به همراه پنل‌های بازشونده شیک (Bottom Sheets).
-- 🌓 **پشتیبانی کامل از حالت تاریک، روشن و هماهنگ با سیستم (Theme Modes):**
-  - پیروی پیش‌فرض از تم سیستم و قابلیت سوییچ سریع تم در نوار بالای برنامه.
-- 🔑 **مدیریت پیشرفته کلیدهای پشتیبان API (Fallback Keys):**
-  - امکان ثبت چندین کلید یدکی Gemini API با قابلیت تست خودکار اتصال، جای‌گذاری سریع و سوییچ خودکار در زمان اتمام سهمیه.
-- 💬 **زیرنویس همزمان و دکمه کنترل شناور (Floating Overlay):**
-  - نمایش دکمه کنترل شناور و متن زیرنویس زنده بر روی سایر برنامه‌ها.
+- **صدای ویدیو:** اسلایدر حالا صدای ویدیو را واقعاً از ۰ تا ۱۰۰ درصد تنظیم می‌کند و بعد از خروج صدای گوشی برمی‌گردد.
+- **عقب و جلو زدن:** ترجمه صحنه قبل قطع می‌شود. مجوز اختیاری در تنظیمات تشخیص را دقیق می‌کند و دکمه «همگام‌سازی» هم اضافه شد.
+- **عقب‌ماندگی:** اگر اینترنت لحظه‌ای قطع شود، دوبله خودش را به ویدیو می‌رساند.
+- **برنامه‌های مسدود:** اگر برنامه‌ای اجازه ضبط صدا ندهد، هم‌آوا خبر می‌دهد.
+- **اتصال:** کلید نامعتبر، سهمیه تمام‌شده و محدودیت منطقه حالا پیام روشن همراه راه‌حل دارند و برنامه دیگر بی‌پایان در حال اتصال نمی‌ماند.
+- **کلید پشتیبان:** اگر کلید اول کار نکند، برنامه با کلید بعدی وصل می‌شود.
+- **قطعی اینترنت:** دوبله بعد از برگشت اینترنت یا تغییر VPN خودکار ادامه پیدا می‌کند.
+- **مدل جدید:** Gemini 4 Live Translate با شروع سریع‌تر.
+- **زیرنویس:** متن ترجمه هم‌زمان با صدا نمایش داده می‌شود.
+- **زبان‌ها:** انتخاب زبانی غیر از فارسی حالا درست کار می‌کند.
+- **رفع خطا:** بسته شدن برنامه با دکمه‌های تنظیمات سریع در اندروید ۱۴ و بالاتر، کم ماندن صدای ویدیو پس از خروج، و نمایش درست تأخیر.
 
 ---
 
 ## English
 
-**1.0.0** — Initial Public Release of HamAva: AI-Powered Real-Time Live Audio Dubbing on Android, Dedicated Cafe Bazaar & Myket Builds, Interactive Onboarding Tour, Material 3 Theme Modes, and Compact Bottom Sheet Selectors.
+**1.2.0** — Dubbing without overlap, more reliable connection, new model and live subtitles
 
-**Key Features:**
-- 🎙️ **Ultra-Low Latency Live Dubbing:**
-  - Real-time voice dubbing of internal device audio (videos, streams) and microphone input powered by Google Gemini Live API.
-- 🏪 **Dedicated Dual Market Builds (Cafe Bazaar & Myket):**
-  - Tailored builds for Iranian Android app stores complying with cross-store linking policies while maintaining an identical package ID (`com.afrouzi.hamava`) and signing key.
-- 🎓 **Interactive Guided Tour Onboarding:**
-  - 5-step intuitive walkthrough welcoming new users and highlighting core features and privacy principles.
-- 📱 **System Audio as Default Input:**
-  - Seamless internal media audio capture enabled by default for frictionless video watching.
-- 🎨 **Material 3 Design & Bottom Sheets:**
-  - Symmetrical single-row selector cards for target language, voice actor, and dubbing tone.
-- 🌓 **Adaptive Light & Dark Theme Support:**
-  - Defaults to system appearance with quick-toggle button in the top bar.
-- 🔑 **Fallback API Keys Management:**
-  - Support for multiple fallback API keys with one-click connectivity checks and automatic failover.
-- 💬 **Floating Overlay & Live Subtitles:**
-  - Quick-access overlay widget with real-time transcribed subtitles on top of other applications.
+- **Video volume:** The slider now really sets the video from 0 to 100 percent, and your volume comes back on exit.
+- **Skipping:** The translation of the old scene stops. An optional permission in Settings makes detection exact, and there is a new Sync button.
+- **Falling behind:** After a short network stall, the dub catches up with the video.
+- **Blocked apps:** HamAva tells you when an app does not allow its sound to be captured.
+- **Connection:** Invalid keys, exhausted quota and unsupported regions now show a clear message with a fix, instead of connecting forever.
+- **Backup keys:** If the first key does not work, the app connects with the next one.
+- **Network loss:** Dubbing resumes by itself when the internet returns or the VPN changes.
+- **New model:** Gemini 4 Live Translate starts speaking sooner.
+- **Subtitles:** The translation is shown while it is spoken.
+- **Languages:** Choosing a language other than Persian now works correctly.
+- **Fixes:** Quick settings tiles crashing the app on Android 14 and later, video volume staying low after exit, and a wrong latency value.
 
 ---
 
 ## Downloads
 
-- **Cafe Bazaar Build**: `hamava-bazaar-v1.0.0.apk` & `.aab`
-- **Myket Build**: `hamava-myket-v1.0.0.apk` & `.aab`
+- **Cafe Bazaar Build**: `hamava-bazaar-v1.2.0.apk` & `.aab`
+- **Myket Build**: `hamava-myket-v1.2.0.apk` & `.aab`
 
-Package: `com.afrouzi.hamava` | Version: `1.0.0` (Code `1`) | Min SDK: `29` | Target SDK: `35`
+Package: `com.afrouzi.hamava` | Version: `1.2.0` (Code `3`) | Min SDK: `29` | Target SDK: `35`
 
-Full documentation: [فارسی](README.md) | [English](README.en.md)
+Full documentation: [فارسی](../README.md) | [English](../README.en.md)

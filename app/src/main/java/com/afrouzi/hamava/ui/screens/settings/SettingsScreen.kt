@@ -7,6 +7,7 @@
 package com.afrouzi.hamava.ui.screens.settings
 
 import android.content.Intent
+import android.provider.Settings
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
@@ -79,7 +80,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.afrouzi.hamava.core.media.MediaWatcher
 import com.afrouzi.hamava.R
 import com.afrouzi.hamava.data.model.DubTone
 import com.afrouzi.hamava.data.model.GeminiConstants
@@ -97,6 +100,11 @@ fun SettingsScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    var hasMediaAccess by remember { mutableStateOf(MediaWatcher.hasAccess(context)) }
+    LifecycleResumeEffect(Unit) {
+        hasMediaAccess = MediaWatcher.hasAccess(context)
+        onPauseOrDispose { }
+    }
     val keyboardController = LocalSoftwareKeyboardController.current
     val scrollState = rememberScrollState()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -330,7 +338,9 @@ fun SettingsScreen(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = stringResource(R.string.connection_failed),
+                                text = uiState.validationError
+                                    ?.getUserMessage(uiState.settings.appLanguage == "fa")
+                                    ?: stringResource(R.string.connection_failed),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = ErrorColor
                             )
@@ -472,7 +482,11 @@ fun SettingsScreen(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = if (uiState.fallbackValidationMessage.isNotBlank()) uiState.fallbackValidationMessage else stringResource(R.string.connection_success),
+                                text = stringResource(
+                                    R.string.fallback_keys_valid,
+                                    uiState.fallbackValidCount,
+                                    uiState.fallbackTestedCount
+                                ),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = SuccessColor
                             )
@@ -492,7 +506,9 @@ fun SettingsScreen(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = if (uiState.fallbackValidationMessage.isNotBlank()) uiState.fallbackValidationMessage else stringResource(R.string.connection_failed),
+                                text = uiState.fallbackValidationError
+                                    ?.getUserMessage(uiState.settings.appLanguage == "fa")
+                                    ?: stringResource(R.string.fallback_keys_empty),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = ErrorColor
                             )
@@ -538,6 +554,34 @@ fun SettingsScreen(
                         Switch(
                             checked = uiState.settings.enableFloatingOverlay,
                             onCheckedChange = { viewModel.toggleFloatingOverlay(it) },
+                            colors = SwitchDefaults.colors(checkedThumbColor = TealActive)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    // Exact seek detection; granted and withdrawn in the system's own settings
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.media_access_title),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = stringResource(R.string.media_access_desc),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = hasMediaAccess,
+                            onCheckedChange = {
+                                context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                            },
                             colors = SwitchDefaults.colors(checkedThumbColor = TealActive)
                         )
                     }

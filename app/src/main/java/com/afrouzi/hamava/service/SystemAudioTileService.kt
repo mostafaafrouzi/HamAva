@@ -40,11 +40,7 @@ class SystemAudioTileService : TileService() {
             startService(stopIntent)
         } else {
             // System audio requires MediaProjection permission prompt from Activity
-            val intent = Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                putExtra("action_trigger_system_dubbing", true)
-            }
-            startActivityAndCollapse(intent)
+            openActivityAndCollapse(MainActivity.startDubbingIntent(this, AudioSourceType.SYSTEM))
         }
     }
 

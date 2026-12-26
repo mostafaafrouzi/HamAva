@@ -6,52 +6,46 @@
 
 package com.afrouzi.hamava.core.gemini
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AudioChunkProcessorTest {
-
     private val processor = AudioChunkProcessor()
 
     @Test
-    fun testBuildRealtimeInputJsonContainsExpectedFields() {
-        val samplePcm = byteArrayOf(1, 2, 3, 4, 5, 6)
-        val json = processor.buildRealtimeInputJson(samplePcm, samplePcm.size)
-
-        assertTrue(json.contains("realtimeInput"))
-        assertTrue(json.contains("mediaChunks"))
-        assertTrue(json.contains("audio/pcm;rate=16000"))
-        assertTrue(json.contains("data"))
+    fun audioIsSentInTheCurrentRealtimeField() {
+        val json = processor.buildRealtimeInputJson(byteArrayOf(1, 2, 3, 4, 9, 9), 4)
+        assertEquals(
+            """{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":"AQIDBA=="}}}""",
+            json
+        )
     }
 
     @Test
-    fun testExtractAudioFromResponse() {
-        val jsonResponse = """
-            {
-                "serverContent": {
-                    "modelTurn": {
-                        "parts": [
-                            {
-                                "inlineData": {
-                                    "mimeType": "audio/pcm;rate=24000",
-                                    "data": "AQIDBA=="
-                                }
-                            }
-                        ]
-                    }
-                }
-            }
-        """.trimIndent()
-
-        val chunks = processor.extractAudioFromResponse(jsonResponse)
-        assertEquals(1, chunks.size)
-        assertEquals(4, chunks[0].size) // AQIDBA== decodes to 4 bytes: 1, 2, 3, 4
+    fun audioAndSubtitleAreReadFromServerContent() {
+        val event = processor.parse(
+            """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000",
+               "data":"AQIDBA=="}}]},"outputTranscription":{"text":" سلام"}}}"""
+        )!!
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4), event.audio.single())
+        assertEquals(" سلام", event.text)
+        assertFalse(event.setupComplete)
     }
 
     @Test
-    fun testExtractAudioWithInvalidJsonReturnsEmptyList() {
-        val chunks = processor.extractAudioFromResponse("invalid json")
-        assertTrue(chunks.isEmpty())
+    fun controlMessagesAreRecognised() {
+        assertTrue(processor.parse("""{"setupComplete":{}}""")!!.setupComplete)
+        assertTrue(processor.parse("""{"goAway":{"timeLeft":"50s"}}""")!!.goAway)
+        assertTrue(processor.parse("""{"serverContent":{"interrupted":true}}""")!!.interrupted)
+    }
+
+    @Test
+    fun malformedMessagesAreIgnored() {
+        assertNull(processor.parse("invalid json"))
+        assertNull(processor.parse(""))
     }
 }

@@ -21,7 +21,10 @@ data class GeminiSetupConfig(
     @SerializedName("generationConfig")
     val generationConfig: GeminiGenerationConfig,
     @SerializedName("systemInstruction")
-    val systemInstruction: GeminiSystemInstruction
+    val systemInstruction: GeminiSystemInstruction,
+    /** An empty object turns subtitles on; null leaves the field out. */
+    @SerializedName("outputAudioTranscription")
+    val outputAudioTranscription: Map<String, String>? = null
 )
 
 data class GeminiGenerationConfig(
@@ -72,11 +75,11 @@ data class GeminiRealtimeInputMessage(
 )
 
 data class GeminiRealtimeInput(
-    @SerializedName("mediaChunks")
-    val mediaChunks: List<GeminiMediaChunk>
+    @SerializedName("audio")
+    val audio: GeminiAudioBlob
 )
 
-data class GeminiMediaChunk(
+data class GeminiAudioBlob(
     @SerializedName("mimeType")
     val mimeType: String = "audio/pcm;rate=16000",
     @SerializedName("data")
@@ -90,19 +93,22 @@ data class GeminiServerMessage(
     val setupComplete: Any? = null,
     @SerializedName("serverContent")
     val serverContent: GeminiServerContent? = null,
-    @SerializedName("toolCall")
-    val toolCall: Any? = null,
-    @SerializedName("error")
-    val error: GeminiServerError? = null
+    @SerializedName("goAway")
+    val goAway: Any? = null
 )
 
 data class GeminiServerContent(
     @SerializedName("modelTurn")
     val modelTurn: GeminiModelTurn? = null,
-    @SerializedName("turnComplete")
-    val turnComplete: Boolean? = null,
+    @SerializedName("outputTranscription")
+    val outputTranscription: GeminiTranscription? = null,
     @SerializedName("interrupted")
     val interrupted: Boolean? = null
+)
+
+data class GeminiTranscription(
+    @SerializedName("text")
+    val text: String? = null
 )
 
 data class GeminiModelTurn(
@@ -111,8 +117,6 @@ data class GeminiModelTurn(
 )
 
 data class GeminiServerPart(
-    @SerializedName("text")
-    val text: String? = null,
     @SerializedName("inlineData")
     val inlineData: GeminiInlineData? = null
 )
@@ -122,13 +126,4 @@ data class GeminiInlineData(
     val mimeType: String? = null,
     @SerializedName("data")
     val data: String? = null // Base64 PCM 24kHz
-)
-
-data class GeminiServerError(
-    @SerializedName("code")
-    val code: Int? = null,
-    @SerializedName("message")
-    val message: String? = null,
-    @SerializedName("status")
-    val status: String? = null
 )

@@ -9,17 +9,11 @@ package com.afrouzi.hamava.service
 import android.content.Intent
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
-import androidx.core.content.ContextCompat
 import com.afrouzi.hamava.MainActivity
 import com.afrouzi.hamava.R
-import com.afrouzi.hamava.core.utils.PermissionUtils
 import com.afrouzi.hamava.data.model.AudioSourceType
 import com.afrouzi.hamava.domain.repository.SettingsRepositoryInterface
 import dagger.hilt.android.AndroidEntryPoint
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -27,8 +21,6 @@ class MicTileService : TileService() {
 
     @Inject
     lateinit var settingsRepository: SettingsRepositoryInterface
-
-    private val serviceScope = CoroutineScope(Dispatchers.Main + Job())
 
     override fun onStartListening() {
         super.onStartListening()
@@ -45,25 +37,8 @@ class MicTileService : TileService() {
             }
             startService(stopIntent)
         } else {
-            // Check permission and API key
-            val settings = settingsRepository.getSettingsSnapshot()
-            if (settings.apiKey.isBlank() || !PermissionUtils.hasRecordAudioPermission(this)) {
-                // Open MainActivity to configure
-                val appIntent = Intent(this, MainActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                }
-                startActivityAndCollapse(appIntent)
-                return
-            }
-
-            serviceScope.launch {
-                settingsRepository.updateAudioSource(AudioSourceType.MIC)
-                val startIntent = Intent(this@MicTileService, DubForegroundService::class.java).apply {
-                    action = DubForegroundService.ACTION_START
-                }
-                ContextCompat.startForegroundService(this@MicTileService, startIntent)
-                updateTileState()
-            }
+            // Android 14 only lets a visible app start using the microphone.
+            openActivityAndCollapse(MainActivity.startDubbingIntent(this, AudioSourceType.MIC))
         }
     }
 

@@ -6,9 +6,11 @@
 
 package com.afrouzi.hamava
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
@@ -32,11 +34,16 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.withResumed
+import com.afrouzi.hamava.core.utils.PermissionUtils
+import com.afrouzi.hamava.data.model.AudioSourceType
 import com.afrouzi.hamava.domain.repository.SettingsRepositoryInterface
 import com.afrouzi.hamava.service.DubForegroundService
 import com.afrouzi.hamava.ui.navigation.HamAvaNavHost
 import com.afrouzi.hamava.ui.theme.HamAvaTheme
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.launch
 import java.util.Locale
 import javax.inject.Inject
 
@@ -63,6 +70,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val micPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted -> if (granted) startMicDubbing() }
+
     override fun attachBaseContext(newBase: Context) {
         val prefs = newBase.getSharedPreferences("hamava_general_prefs", Context.MODE_PRIVATE)
         val lang = prefs.getString("app_language", "fa") ?: "fa"
@@ -78,10 +89,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Handle Quick Tile trigger if applicable
-        if (intent?.getBooleanExtra("action_trigger_system_dubbing", false) == true) {
-            requestMediaProjection()
-        }
+        handleTileRequest(intent)
 
         setContent {
             val settings by settingsRepository.settingsFlow.collectAsState(
@@ -122,9 +130,56 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun requestMediaProjection() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            projectionLauncher.launch(mediaProjectionManager.createScreenCaptureIntent())
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleTileRequest(intent)
+    }
+
+    /** Starts dubbing after a tap on a quick settings tile, once per tap. */
+    private fun handleTileRequest(intent: Intent?) {
+        val source = intent?.getStringExtra(EXTRA_START_SOURCE)
+            ?.let { name -> AudioSourceType.entries.firstOrNull { it.name == name } } ?: return
+        intent.removeExtra(EXTRA_START_SOURCE)
+        lifecycleScope.launch {
+            settingsRepository.updateAudioSource(source)
+            // Without a key the home screen already asks for one.
+            if (settingsRepository.getSettingsSnapshot().apiKey.isBlank()) return@launch
+            withResumed {
+                when {
+                    source == AudioSourceType.SYSTEM -> requestMediaProjection()
+                    PermissionUtils.hasRecordAudioPermission(this@MainActivity) -> startMicDubbing()
+                    else -> micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            }
         }
+    }
+
+    private fun startMicDubbing() {
+        val intent = Intent(this, DubForegroundService::class.java).setAction(DubForegroundService.ACTION_START)
+        ContextCompat.startForegroundService(this, intent)
+    }
+
+    private fun requestMediaProjection() {
+        val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            // Skips the "single app" choice, which would silence every app but the chosen one.
+            mediaProjectionManager.createScreenCaptureIntent(
+                MediaProjectionConfig.createConfigForDefaultDisplay()
+            )
+        } else {
+            mediaProjectionManager.createScreenCaptureIntent()
+        }
+        projectionLauncher.launch(captureIntent)
+    }
+
+    companion object {
+        private const val EXTRA_START_SOURCE = "start_dubbing_source"
+
+        fun startDubbingIntent(context: Context, source: AudioSourceType): Intent =
+            Intent(context, MainActivity::class.java)
+                // The action keeps the pending intents of the two tiles apart.
+                .setAction("com.afrouzi.hamava.action.START_${source.name}")
+                .putExtra(EXTRA_START_SOURCE, source.name)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
     }
 }

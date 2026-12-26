@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug builds only: the audio stream experiment of phase 2. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity
+            android:name=".lab.StreamLabActivity"
+            android:exported="true"
+            android:label="آزمایش صدا"
+            android:screenOrientation="portrait"
+            android:taskAffinity="com.afrouzi.hamava.lab"
+            android:theme="@android:style/Theme.DeviceDefault.Light">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- Driven by adb only. -->
+        <activity
+            android:name=".lab.TestPlayerActivity"
+            android:exported="true"
+            android:label="Test player"
+            android:launchMode="singleTask"
+            android:permission="android.permission.DUMP"
+            android:taskAffinity="com.afrouzi.hamava.testplayer"
+            android:theme="@android:style/Theme.DeviceDefault.Light" />
+        <service
+            android:name=".lab.StreamLabService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+    </application>
+</manifest>

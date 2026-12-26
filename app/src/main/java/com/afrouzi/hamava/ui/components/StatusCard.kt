@@ -126,7 +126,7 @@ fun StatusCard(
                 )
                 Spacer(modifier = Modifier.width(4.dp))
                 Text(
-                    text = if (latencyMs > 0) stringResource(R.string.latency_ms, latencyMs) else "-- ms",
+                    text = if (latencyMs > 0) stringResource(R.string.latency_seconds, latencyMs / 1000f) else "--",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Bold,
                     color = if (latencyMs > 0) TealActive else MaterialTheme.colorScheme.onSurfaceVariant

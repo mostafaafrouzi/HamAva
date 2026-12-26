@@ -63,6 +63,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -80,10 +81,12 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.afrouzi.hamava.R
 import com.afrouzi.hamava.core.utils.PermissionUtils
 import com.afrouzi.hamava.data.model.AudioSourceType
+import com.afrouzi.hamava.data.model.DubError
 import com.afrouzi.hamava.data.model.DubStatus
 import com.afrouzi.hamava.service.DubForegroundService
 import com.afrouzi.hamava.ui.components.AudioWaveform
@@ -135,6 +138,12 @@ fun HomeScreen(
             viewModel.toggleDubbing()
         }
     }
+
+    // Android documents this permission as required for capturing system audio. Some devices work
+    // without it, so a refusal does not block dubbing.
+    val systemAudioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { onRequestMediaProjection() }
 
     // Notification Permission Launcher (Android 13+)
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -204,12 +213,11 @@ fun HomeScreen(
         )
     }
 
-    val canDrawOverlays = remember(uiState.currentSettings.enableFloatingOverlay) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            Settings.canDrawOverlays(context)
-        } else {
-            true
-        }
+    // Checked on every return to the app, because the permission is granted in system settings.
+    var canDrawOverlays by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    LifecycleResumeEffect(Unit) {
+        canDrawOverlays = Settings.canDrawOverlays(context)
+        onPauseOrDispose { }
     }
 
     val isSessionActiveOrPaused = uiState.status == DubStatus.ACTIVE_LISTENING ||
@@ -337,7 +345,7 @@ fun HomeScreen(
                                 .padding(horizontal = 8.dp, vertical = 3.dp)
                         ) {
                             Text(
-                                text = "${uiState.latencyMs} ms",
+                                text = stringResource(R.string.latency_seconds, uiState.latencyMs / 1000f),
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = TealActive
@@ -346,6 +354,15 @@ fun HomeScreen(
                     }
                 }
             }
+
+            uiState.error?.takeIf { it !is DubError.ApiKeyMissing }?.let { error ->
+                ErrorCard(
+                    message = error.getUserMessage(isPersian),
+                    onOpenSettings = onNavigateToSettings.takeIf { error.isFixedInSettings }
+                )
+            }
+
+            uiState.notice?.let { ErrorCard(message = it.getUserMessage(isPersian), onOpenSettings = null) }
 
             // API Key Missing Warning Banner
             AnimatedVisibility(
@@ -630,8 +647,10 @@ fun HomeScreen(
                             if (uiState.currentSettings.audioSource == AudioSourceType.SYSTEM) {
                                 if (DubForegroundService.activeMediaProjection != null) {
                                     viewModel.toggleDubbing()
-                                } else {
+                                } else if (PermissionUtils.hasRecordAudioPermission(context)) {
                                     onRequestMediaProjection()
+                                } else {
+                                    systemAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                 }
                             } else {
                                 if (PermissionUtils.hasRecordAudioPermission(context)) {
@@ -761,6 +780,30 @@ fun HomeScreen(
                 settings = uiState.currentSettings,
                 modifier = Modifier.padding(bottom = 24.dp)
             )
+        }
+    }
+}
+
+@Composable
+private fun ErrorCard(message: String, onOpenSettings: (() -> Unit)?) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 14.dp),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = ErrorColor.copy(alpha = 0.15f))
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            if (onOpenSettings != null) {
+                TextButton(onClick = onOpenSettings) {
+                    Text(stringResource(R.string.open_settings))
+                }
+            }
         }
     }
 }

@@ -10,6 +10,7 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
+import com.afrouzi.hamava.core.audio.VideoVolume
 import dagger.hilt.android.HiltAndroidApp
 
 @HiltAndroidApp
@@ -18,6 +19,17 @@ class HamAvaApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        restoreVolumeAfterCrash()
+    }
+
+    /** Creating [VideoVolume] undoes a killed session; the handler covers a crash of this process. */
+    private fun restoreVolumeAfterCrash() {
+        val videoVolume = VideoVolume.get(this)
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            videoVolume.release()
+            previous?.uncaughtException(thread, error)
+        }
     }
 
     private fun createNotificationChannel() {

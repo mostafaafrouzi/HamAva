@@ -35,11 +35,13 @@ import com.afrouzi.hamava.R
 import com.afrouzi.hamava.data.model.AudioSourceType
 import com.afrouzi.hamava.data.model.DubSettings
 import com.afrouzi.hamava.data.model.DubStatus
+import java.util.Locale
 import kotlin.math.abs
 
 class FloatingOverlayManager(
     private val context: Context,
     private val onTogglePause: () -> Unit,
+    private val onSync: () -> Unit,
     private val onStopSession: () -> Unit,
     private val onOriginalVolumeChanged: (Float) -> Unit
 ) {
@@ -64,6 +66,8 @@ class FloatingOverlayManager(
 
     private var currentStatus: DubStatus = DubStatus.IDLE
     private var isExpanded = false
+    private var hasNotice = false
+    private var subtitlesEnabled = true
     private var isOverlayVisible = false
 
     private var screenWidth = 1080
@@ -168,6 +172,7 @@ class FloatingOverlayManager(
 
     @SuppressLint("ClickableViewAccessibility")
     private fun buildViewHierarchy(settings: DubSettings) {
+        subtitlesEnabled = settings.enableSubtitles
         val root = FrameLayout(context).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -309,7 +314,7 @@ class FloatingOverlayManager(
         statusRow.addView(statusBadge)
 
         latencyBadge = TextView(context).apply {
-            text = "-- ms"
+            text = "--"
             setTextColor(tealColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             val p = dpToPx(4f)
@@ -381,6 +386,22 @@ class FloatingOverlayManager(
             })
         }
         panel.addView(volumeSlider)
+
+        val syncButton = TextView(context).apply {
+            text = if (settings.appLanguage == "fa") "⟳ همگام‌سازی با ویدیو" else "⟳ Sync with video"
+            setTextColor(tealColor)
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            val p = dpToPx(8f)
+            setPadding(p, p, p, p)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dpToPx(10f) }
+            background = createRoundedDrawable(iosControlBg, dpToPx(12f).toFloat(), iosBorderColor, dpToPx(1f))
+            setOnClickListener { onSync() }
+        }
+        panel.addView(syncButton)
 
         // Dual Action Controls: Pause/Resume Toggle + Full Stop
         val actionRow = LinearLayout(context).apply {
@@ -547,8 +568,8 @@ class FloatingOverlayManager(
             statusBadge?.text = text
             statusBadge?.setTextColor(color)
 
-            if (status == DubStatus.PAUSED) {
-                playPauseButton?.text = "▶ ادامه دوبله"
+            if (status == DubStatus.PAUSED || status == DubStatus.ERROR) {
+                playPauseButton?.text = if (status == DubStatus.ERROR) "↻ تلاش دوباره" else "▶ ادامه دوبله"
                 playPauseButton?.background = createRoundedDrawable(iosGreen, dpToPx(12f).toFloat())
                 bubbleIcon?.setImageResource(R.drawable.ic_play_arrow)
                 (bubbleGlowView?.background as? GradientDrawable)?.apply {
@@ -570,12 +591,30 @@ class FloatingOverlayManager(
 
     fun updateLatency(latencyMs: Long) {
         mainHandler.post {
-            latencyBadge?.text = "$latencyMs ms"
+            latencyBadge?.text = if (latencyMs > 0) "%.1f s".format(Locale.ENGLISH, latencyMs / 1000f) else "--"
+        }
+    }
+
+    /** Errors use the subtitle box, even when subtitles are off, so the reason is never hidden. */
+    fun showError(message: String) {
+        mainHandler.post {
+            subtitleTicker?.visibility = View.VISIBLE
+            subtitleTicker?.text = message
+        }
+    }
+
+    /** Shown in the subtitle box until [message] is null. */
+    fun showNotice(message: String?) {
+        if (message == null && !hasNotice) return
+        hasNotice = message != null
+        mainHandler.post {
+            subtitleTicker?.visibility = if (message != null || subtitlesEnabled) View.VISIBLE else View.GONE
+            subtitleTicker?.text = message.orEmpty()
         }
     }
 
     fun updateSubtitle(text: String) {
-        if (text.isNotBlank()) {
+        if (text.isNotBlank() && !hasNotice) {
             mainHandler.post {
                 subtitleTicker?.text = text
             }

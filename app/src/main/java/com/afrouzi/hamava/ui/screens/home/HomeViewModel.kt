@@ -85,10 +85,19 @@ class HomeViewModel @Inject constructor(
             }
         }
 
+        viewModelScope.launch {
+            DubForegroundService.noticeFlow.collect { notice -> _uiState.update { it.copy(notice = notice) } }
+        }
+
         // Observe Errors
         viewModelScope.launch {
             DubForegroundService.errorFlow.collect { err ->
-                _uiState.update { it.copy(error = err, status = DubStatus.ERROR) }
+                _uiState.update {
+                    it.copy(
+                        error = err,
+                        status = if (err != null) DubStatus.ERROR else DubForegroundService.statusFlow.value
+                    )
+                }
             }
         }
     }

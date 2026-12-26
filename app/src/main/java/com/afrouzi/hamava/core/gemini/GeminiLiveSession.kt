@@ -6,358 +6,311 @@
 
 package com.afrouzi.hamava.core.gemini
 
-import android.os.SystemClock
 import android.util.Log
-import com.afrouzi.hamava.data.model.DubError
 import com.afrouzi.hamava.data.model.DubSettings
-import com.afrouzi.hamava.data.model.DubStatus
-import com.afrouzi.hamava.data.model.DubTone
 import com.afrouzi.hamava.data.model.GeminiConstants
-import com.google.gson.Gson
+import com.google.gson.GsonBuilder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
-import java.net.InetSocketAddress
-import java.net.Proxy
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
+import okio.ByteString
+import java.util.concurrent.atomic.AtomicLong
 
+/**
+ * A self-healing Live API connection.
+ *
+ * All state changes run on one serial dispatcher. Every socket belongs to a generation, and events
+ * from an older generation are ignored, so a dying socket can never disturb its replacement.
+ *
+ * An epoch is one continuous stretch of the video. It outlives reconnects and changes only when the
+ * video jumps, so replies about the scene before the jump can be recognised and dropped.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
 class GeminiLiveSession(
     private val settings: DubSettings,
-    private val onAudioReceived: (ByteArray) -> Unit,
-    private val onTextReceived: ((String) -> Unit)? = null,
-    private val onStatusChanged: (DubStatus) -> Unit,
-    private val onLatencyUpdated: (Long) -> Unit,
-    private val onError: (DubError) -> Unit
+    private val listener: Listener,
+    private val networkMonitor: NetworkMonitor? = null,
+    private val endpoint: String = GeminiConstants.LIVE_API_WS_URL,
+    private val timing: Timing = Timing()
 ) {
-
-    private val gson = Gson()
-    private val chunkProcessor = AudioChunkProcessor(gson)
-
-    private val availableApiKeys = listOf(settings.apiKey) + settings.fallbackApiKeys.filter { it.isNotBlank() }
-    private var currentKeyIndex = AtomicInteger(0)
-
-    private val client: OkHttpClient = createHttpClient()
-
-    private var webSocket: WebSocket? = null
-    private val isConnected = AtomicBoolean(false)
-    private val isSetupComplete = AtomicBoolean(false)
-    private val isManuallyClosed = AtomicBoolean(false)
-    private val reconnectAttempts = AtomicInteger(0)
-    private val fallbackAttempts = AtomicInteger(0)
-
-    private var sessionScope = CoroutineScope(Dispatchers.IO + Job())
-    private var lastSendTimestamp = 0L
-    private var effectiveModel: String = settings.model
-    private var effectiveWsUrl: String = GeminiConstants.LIVE_API_WS_URL
-
-    private fun createHttpClient(): OkHttpClient {
-        val builder = OkHttpClient.Builder()
-            .readTimeout(0, TimeUnit.MILLISECONDS)
-            .writeTimeout(10, TimeUnit.SECONDS)
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .pingInterval(10, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-
-        if (settings.proxyType != "NONE" && settings.proxyHost.isNotBlank() && settings.proxyPort > 0) {
-            try {
-                val proxyType = if (settings.proxyType == "SOCKS") Proxy.Type.SOCKS else Proxy.Type.HTTP
-                val proxy = Proxy(proxyType, InetSocketAddress(settings.proxyHost, settings.proxyPort))
-                builder.proxy(proxy)
-                Log.d(TAG, "Configured ${settings.proxyType} proxy at ${settings.proxyHost}:${settings.proxyPort}")
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to configure proxy: ${e.localizedMessage}")
-            }
-        }
-        return builder.build()
+    interface Listener {
+        fun onConnecting()
+        fun onReady()
+        /** [epoch] tells which scene the reply belongs to; see [resync]. */
+        fun onAudio(pcm24k: ByteArray, epoch: Int)
+        fun onText(text: String, epoch: Int)
+        fun onInterrupted()
+        /** The session gave up. Only a new session can continue. */
+        fun onFatal(failure: LiveFailure)
     }
 
-    private fun getActiveApiKey(): String {
-        val idx = currentKeyIndex.get().coerceIn(0, availableApiKeys.size - 1)
-        return availableApiKeys[idx]
-    }
+    data class Timing(
+        val setupTimeoutMs: Long = 15_000,
+        val stableAfterMs: Long = 30_000,
+        /** Speech sent without any reply from the server before the connection counts as stuck. */
+        val unansweredSpeechMs: Long = 10_000
+    )
+
+    private class Connection(val generation: Int, val socket: WebSocket)
+
+    private val keys = (listOf(settings.apiKey) + settings.fallbackApiKeys)
+        .map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    private val models = (listOf(settings.model) + GeminiConstants.AVAILABLE_MODELS.map { it.first })
+        .filter { it.isNotBlank() }.distinct()
+    private val policy = ReconnectPolicy(keys.size, models.size)
+
+    private val processor = AudioChunkProcessor(GsonBuilder().disableHtmlEscaping().create())
+    private val client = LiveHttp.newClient(settings)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+
+    // Confined to [scope].
+    private var socket: WebSocket? = null
+    private var timer: Job? = null
+    private var openedNs = 0L
+
+    @Volatile
+    private var suspended = false
+
+    @Volatile
+    private var generation = 0
+
+    @Volatile
+    private var closed = false
+
+    /** Set only while the server is ready for audio. */
+    @Volatile
+    private var ready: Connection? = null
+    private val unansweredMs = AtomicLong()
+
+    @Volatile
+    private var epoch = 0
+    private var lastResyncNs = System.nanoTime() - RAPID_RESYNC_MS * 1_000_000
+
+    /** The newest audio captured while no connection is ready, so a scene keeps its first words. */
+    private val pending = ArrayDeque<ByteArray>()
 
     fun connect() {
-        val activeKey = getActiveApiKey()
-        if (activeKey.isBlank()) {
-            Log.e(TAG, "API key is blank, cannot connect")
-            onError(DubError.ApiKeyMissing)
-            return
-        }
-
-        isManuallyClosed.set(false)
-        isSetupComplete.set(false)
-        onStatusChanged(DubStatus.CONNECTING)
-
-        sessionScope.launch {
-            resolveModelAndConnect()
+        scope.launch {
+            if (keys.isEmpty()) {
+                listener.onFatal(LiveFailure.KEY_INVALID)
+                return@launch
+            }
+            networkMonitor?.start { onNetworkChanged() }
+            open()
         }
     }
 
-    private fun resolveModelAndConnect() {
-        effectiveModel = if (settings.model.isNotBlank()) settings.model else GeminiConstants.DEFAULT_MODEL
-        effectiveWsUrl = GeminiConstants.LIVE_API_WS_URL
-        Log.d(TAG, "Selected Gemini model: $effectiveModel via $effectiveWsUrl (Key #${currentKeyIndex.get() + 1}/${availableApiKeys.size})")
-        connectDirectly()
-    }
-
-    private fun connectDirectly() {
-        val activeKey = getActiveApiKey()
-        val wsUrl = "$effectiveWsUrl?key=$activeKey"
-        val request = Request.Builder()
-            .url(wsUrl)
-            .build()
-
-        webSocket = client.newWebSocket(request, createWebSocketListener())
-    }
-
-    private fun createWebSocketListener(): WebSocketListener {
-        return object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                Log.d(TAG, "WebSocket connected successfully! Sending setup message...")
-                isConnected.set(true)
-                reconnectAttempts.set(0)
-                fallbackAttempts.set(0)
-                sendSetupMessage(webSocket)
+    /** Sends 16 kHz mono PCM. While the connection is not ready, only the newest audio is kept. */
+    fun sendAudio(pcm16k: ByteArray, isVoice: Boolean) {
+        val connection = synchronized(pending) {
+            ready ?: run {
+                if (closed || suspended) return
+                pending += pcm16k
+                if (pending.size > MAX_PENDING_CHUNKS) pending.removeFirst()
+                return
             }
-
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                handleIncomingMessage(text)
-            }
-
-            override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
-                handleIncomingMessage(bytes.utf8())
-            }
-
-            private fun handleIncomingMessage(text: String) {
-                if (text.contains("\"setupComplete\"")) {
-                    Log.d(TAG, "SetupComplete received from Gemini Live API! Ready to stream audio.")
-                    isSetupComplete.set(true)
-                    onStatusChanged(DubStatus.ACTIVE_LISTENING)
-                    return
-                }
-
-                if (text.contains("\"error\"")) {
-                    Log.e(TAG, "Gemini Live API returned error frame: $text")
-                }
-
-                // Extract text subtitles if present
-                val subText = chunkProcessor.extractTextFromResponse(text)
-                if (!subText.isNullOrBlank()) {
-                    onTextReceived?.invoke(subText)
-                }
-
-                // Extract audio chunks
-                val chunks = chunkProcessor.extractAudioFromResponse(text)
-                if (chunks.isNotEmpty()) {
-                    if (lastSendTimestamp > 0) {
-                        val latency = SystemClock.elapsedRealtime() - lastSendTimestamp
-                        onLatencyUpdated(latency)
-                    }
-                    onStatusChanged(DubStatus.ACTIVE_SPEAKING)
-                    for (chunk in chunks) {
-                        onAudioReceived(chunk)
-                    }
-                }
-
-                if (text.contains("\"turnComplete\":true")) {
-                    Log.d(TAG, "TurnComplete received from Gemini Live API")
-                    sessionScope.launch {
-                        delay(400)
-                        if (isConnected.get() && isSetupComplete.get()) {
-                            onStatusChanged(DubStatus.ACTIVE_LISTENING)
-                        }
-                    }
-                }
-            }
-
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                Log.d(TAG, "WebSocket onClosing: code=$code, reason=$reason")
-                webSocket.close(code, reason)
-                isConnected.set(false)
-                isSetupComplete.set(false)
-            }
-
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                Log.d(TAG, "WebSocket onClosed: code=$code, reason=$reason")
-                isConnected.set(false)
-                isSetupComplete.set(false)
-                if (!isManuallyClosed.get()) {
-                    if (code == 1008) {
-                        Log.e(TAG, "Google closed session with 1008: $reason")
-                        handleModelFallback(reason)
-                    } else {
-                        handleReconnection()
-                    }
-                } else {
-                    onStatusChanged(DubStatus.IDLE)
-                }
-            }
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                Log.e(TAG, "WebSocket onFailure: ${t.localizedMessage}, responseCode=${response?.code}", t)
-                isConnected.set(false)
-                isSetupComplete.set(false)
-                if (!isManuallyClosed.get()) {
-                    val code = response?.code ?: 0
-                    if (code == 400 || code == 403 || code == 429) {
-                        if (tryFallbackToNextApiKey()) {
-                            Log.i(TAG, "Switched to backup API key #${currentKeyIndex.get() + 1}")
-                            connectDirectly()
-                            return
-                        }
-                        onError(DubError.ApiKeyInvalid)
-                        onStatusChanged(DubStatus.ERROR)
-                    } else {
-                        handleReconnection(t.localizedMessage ?: "WebSocket failure")
-                    }
-                } else {
-                    onStatusChanged(DubStatus.IDLE)
-                }
+        }
+        // Stale audio is worse than missing audio on a link that cannot keep up.
+        if (connection.socket.queueSize() > MAX_QUEUED_BYTES) return
+        connection.socket.send(processor.buildRealtimeInputJson(pcm16k, pcm16k.size))
+        if (isVoice) {
+            val chunkMs = pcm16k.size * 1_000L / (GeminiConstants.SAMPLE_RATE_IN * 2)
+            if (unansweredMs.addAndGet(chunkMs) >= timing.unansweredSpeechMs) {
+                unansweredMs.set(0)
+                fail(connection.generation, LiveFailure.NETWORK, "no reply to speech")
             }
         }
     }
 
-    private fun tryFallbackToNextApiKey(): Boolean {
-        val nextIdx = currentKeyIndex.incrementAndGet()
-        if (nextIdx < availableApiKeys.size) {
-            return true
+    /**
+     * Forgets everything sent so far, because the video jumped. The model cannot be told to drop
+     * what it is translating, so it gets a new connection. Returns the new epoch at once.
+     */
+    fun resync(): Int {
+        val rapid: Boolean
+        val current = synchronized(pending) {
+            ready = null
+            pending.clear()
+            val now = System.nanoTime()
+            rapid = now - lastResyncNs < RAPID_RESYNC_MS * 1_000_000
+            lastResyncNs = now
+            ++epoch
         }
-        currentKeyIndex.set(0) // Wrap around
-        return false
+        scope.launch {
+            if (closed || suspended || current != epoch) return@launch
+            if (!rapid) {
+                open()
+                return@launch
+            }
+            // While the user drags the seek bar, only the last position is worth a connection.
+            dropSocket()
+            listener.onConnecting()
+            timer = scope.launch {
+                delay(SCRUB_SETTLE_MS)
+                timer = null
+                open()
+            }
+        }
+        return current
     }
 
-    private fun handleModelFallback(reason: String) {
-        val attempt = fallbackAttempts.incrementAndGet()
-        val candidates = listOf(
-            "models/gemini-3.5-live-translate-preview",
-            "models/gemini-3.8-live",
-            "models/gemini-3.1-flash-live-preview"
+    /** Drops the connection while the user has paused; the server would close an idle one anyway. */
+    fun suspendStreaming() {
+        synchronized(pending) {
+            ready = null
+            suspended = true
+            pending.clear()
+        }
+        scope.launch {
+            dropSocket()
+        }
+    }
+
+    fun resumeStreaming() {
+        suspended = false
+        scope.launch {
+            open()
+        }
+    }
+
+    fun close() {
+        closed = true
+        ready = null
+        scope.launch {
+            networkMonitor?.stop()
+            dropSocket()
+            LiveHttp.release(client)
+        }.invokeOnCompletion { scope.cancel() }
+    }
+
+    private fun open() {
+        if (closed || suspended) return
+        dropSocket()
+        val current = generation
+        val model = models[policy.modelIndex]
+        Log.d(TAG, "Connecting: model=$model, key ${policy.keyIndex + 1}/${keys.size}")
+        openedNs = System.nanoTime()
+        listener.onConnecting()
+        socket = client.newWebSocket(
+            LiveHttp.request(endpoint, keys[policy.keyIndex]),
+            SocketListener(current, epoch, model)
         )
-        if (attempt <= candidates.size * 2) {
-            val nextModel = candidates[(attempt - 1) % candidates.size]
-            val useAlpha = (attempt > candidates.size)
-            effectiveModel = nextModel
-            effectiveWsUrl = if (useAlpha) {
-                "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent"
-            } else {
-                "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
-            }
-            Log.d(TAG, "Fallback attempt #$attempt: trying model $effectiveModel on $effectiveWsUrl")
-            sessionScope.launch {
-                delay(800)
-                if (!isManuallyClosed.get()) {
-                    connectDirectly()
+        timer = scope.launch {
+            delay(timing.setupTimeoutMs)
+            fail(current, LiveFailure.NETWORK, "setup timeout")
+        }
+    }
+
+    /** Retires the current generation, so its later events are ignored. */
+    private fun dropSocket() {
+        generation++
+        ready = null
+        unansweredMs.set(0)
+        timer?.cancel()
+        timer = null
+        socket?.let { if (!it.close(1000, null)) it.cancel() }
+        socket = null
+    }
+
+    private fun markReady(from: Int, fromEpoch: Int) {
+        if (from != generation || fromEpoch != epoch || closed || suspended) return
+        unansweredMs.set(0)
+        val connection = Connection(from, socket ?: return)
+        synchronized(pending) {
+            pending.forEach { connection.socket.send(processor.buildRealtimeInputJson(it, it.size)) }
+            pending.clear()
+            ready = connection
+        }
+        timer?.cancel()
+        timer = scope.launch {
+            delay(timing.stableAfterMs)
+            policy.onStable()
+        }
+        Log.d(TAG, "Ready after ${(System.nanoTime() - openedNs) / 1_000_000} ms")
+        listener.onReady()
+    }
+
+    private fun fail(from: Int, failure: LiveFailure, detail: String) {
+        scope.launch {
+            if (from != generation || closed) return@launch
+            Log.w(TAG, "Connection ended: $failure ($detail)")
+            socket?.cancel()
+            dropSocket()
+            listener.onConnecting()
+            // Offline time must not use up the attempts; onNetworkChanged() reconnects.
+            if (failure == LiveFailure.NETWORK && networkMonitor?.isOnline == false) return@launch
+            when (val action = policy.onFailure(failure)) {
+                is ReconnectAction.Retry -> timer = scope.launch {
+                    delay(action.delayMs)
+                    // open() cancels the timer, which is this very job.
+                    timer = null
+                    open()
+                }
+                is ReconnectAction.GiveUp -> {
+                    networkMonitor?.stop()
+                    listener.onFatal(action.failure)
                 }
             }
-        } else {
-            Log.e(TAG, "All fallback models exhausted for Live API: $reason")
-            onError(DubError.NetworkError("Gemini Live API: $reason"))
-            onStatusChanged(DubStatus.ERROR)
         }
     }
 
-    private fun handleReconnection(reason: String = "") {
-        val attempt = reconnectAttempts.incrementAndGet()
-        if (attempt <= MAX_RECONNECT_ATTEMPTS) {
-            val delayMs = (attempt * 1000L).coerceAtMost(5000L)
-            Log.d(TAG, "Reconnecting attempt #$attempt in ${delayMs}ms (reason: $reason)")
-            onStatusChanged(DubStatus.CONNECTING)
-            sessionScope.launch {
-                delay(delayMs)
-                if (!isManuallyClosed.get()) {
-                    connectDirectly()
-                }
-            }
-        } else {
-            Log.e(TAG, "Max reconnect attempts ($MAX_RECONNECT_ATTEMPTS) reached")
-            onError(DubError.NetworkError("Failed to reconnect after $MAX_RECONNECT_ATTEMPTS attempts: $reason"))
-            onStatusChanged(DubStatus.ERROR)
+    private fun onNetworkChanged() {
+        scope.launch {
+            Log.d(TAG, "Network changed, reconnecting")
+            open()
         }
     }
 
-    private fun sendSetupMessage(ws: WebSocket) {
-        val toneInstruction = when (settings.dubTone) {
-            DubTone.COLLOQUIAL -> "Use natural, conversational, and everyday colloquial Persian (فارسی محاوره‌ای و عامیانه). Translate slang and casual phrases naturally into everyday spoken Persian. Match the emotion and energy."
-            DubTone.FORMAL -> "Use formal, academic, and literary Persian (فارسی رسمی و فصیح). Ideal for educational courses, conferences, and news broadcasts. Maintain eloquent vocabulary and correct grammatical structure."
-            DubTone.TECHNICAL -> "Use professional technical Persian. Keep key technical, engineering, software, and AI terms in English or industry standard terms. Do not over-translate specialized terms."
+    private inner class SocketListener(
+        private val own: Int,
+        private val ownEpoch: Int,
+        private val model: String
+    ) : WebSocketListener() {
+
+        override fun onOpen(webSocket: WebSocket, response: Response) {
+            webSocket.send(processor.toJson(LiveSetupFactory.create(settings, model)))
         }
 
-        val lowLatencyInstruction = if (settings.lowLatencyMode) {
-            " CRITICAL REAL-TIME STREAMING: Translate incrementally with the lowest possible latency. Do not wait for complete sentences; stream short translated phrases continuously as the speech arrives. Speak briskly and fluidly with zero hesitation."
-        } else ""
+        override fun onMessage(webSocket: WebSocket, text: String) = handle(text)
 
-        val prompt = "You are a professional real-time dubbing assistant. " +
-                "You will hear live speech. Immediately translate and speak everything into " +
-                "${settings.targetLanguage.nameEn} (${settings.targetLanguage.nameFa}). " +
-                "$toneInstruction$lowLatencyInstruction " +
-                "Preserve the emotional tone, cadence, and human feel of the original speaker. " +
-                "Speak ONLY the translated speech. Do not add comments, greetings, or explanations."
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) = handle(bytes.utf8())
 
-        val setupMsg = GeminiLiveSetupMessage(
-            setup = GeminiSetupConfig(
-                model = effectiveModel,
-                generationConfig = GeminiGenerationConfig(
-                    responseModalities = listOf("AUDIO"),
-                    speechConfig = GeminiSpeechConfig(
-                        voiceConfig = GeminiVoiceConfig(
-                            prebuiltVoiceConfig = GeminiPrebuiltVoiceConfig(
-                                voiceName = settings.voice.id
-                            )
-                        )
-                    ),
-                    translationConfig = GeminiTranslationConfig(
-                        targetLanguageCode = settings.targetLanguage.code
-                    )
-                ),
-                systemInstruction = GeminiSystemInstruction(
-                    parts = listOf(GeminiPartText(text = prompt))
-                )
-            )
-        )
-        val json = gson.toJson(setupMsg)
-        Log.d(TAG, "Sending setup frame: $json")
-        ws.send(json)
-    }
+        private fun handle(text: String) {
+            if (own != generation || closed) return
+            unansweredMs.set(0)
+            val event = processor.parse(text) ?: return
+            if (event.setupComplete) scope.launch { markReady(own, ownEpoch) }
+            if (event.interrupted) listener.onInterrupted()
+            event.text?.let { listener.onText(it, ownEpoch) }
+            event.audio.forEach { listener.onAudio(it, ownEpoch) }
+            if (event.goAway) scope.launch { if (own == generation) open() }
+        }
 
-    fun sendAudioChunk(pcmData: ByteArray, length: Int, rms: Float = 0f) {
-        if (!isConnected.get() || !isSetupComplete.get() || webSocket == null || length <= 0) return
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            webSocket.close(1000, null)
+            fail(own, LiveFailureClassifier.fromClose(code, reason), "close $code: $reason")
+        }
 
-        try {
-            val json = chunkProcessor.buildRealtimeInputJson(pcmData, length)
-            lastSendTimestamp = SystemClock.elapsedRealtime()
-            webSocket?.send(json)
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to send audio chunk: ${e.localizedMessage}")
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            fail(own, LiveHttp.failureOf(response), "${response?.code ?: ""} ${t.message}")
         }
     }
 
-    fun disconnect() {
-        Log.d(TAG, "Disconnecting Gemini Live session")
-        isManuallyClosed.set(true)
-        isConnected.set(false)
-        isSetupComplete.set(false)
-        try {
-            webSocket?.close(1000, "User disconnected")
-        } catch (e: Exception) {
-            // Ignore
-        }
-        webSocket = null
-        onStatusChanged(DubStatus.IDLE)
-    }
-
-    fun isSessionActive(): Boolean = isConnected.get() && isSetupComplete.get()
-
-    companion object {
-        private const val TAG = "HamAva"
-        private const val MAX_RECONNECT_ATTEMPTS = 5
+    private companion object {
+        const val TAG = "HamAva"
+        /** About three seconds of encoded audio. */
+        const val MAX_QUEUED_BYTES = 130_000L
+        /** Chunks last 100 ms. More would only make the translation start further behind. */
+        const val MAX_PENDING_CHUNKS = 15
+        const val RAPID_RESYNC_MS = 1_000L
+        const val SCRUB_SETTLE_MS = 400L
     }
 }

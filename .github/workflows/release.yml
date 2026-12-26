@@ -95,6 +95,15 @@ jobs:
           jarsigner -verify -verbose -certs "release-artifacts/hamava-bazaar-v${VERSION}.aab"
           jarsigner -verify -verbose -certs "release-artifacts/hamava-myket-v${VERSION}.aab"
 
+      - name: Check That No API Key Is Packaged
+        run: |
+          for FILE in release-artifacts/*; do
+            if unzip -p "$FILE" '*.dex' | grep -aqE 'AIza[0-9A-Za-z_-]{35}|AQ\.[0-9A-Za-z_-]{30,}'; then
+              echo "::error::$FILE contains an API key."
+              exit 1
+            fi
+          done
+
       - name: Update GitHub Release
         uses: softprops/action-gh-release@v2
         with:

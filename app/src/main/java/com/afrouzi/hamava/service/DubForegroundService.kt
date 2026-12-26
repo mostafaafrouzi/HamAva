@@ -22,6 +22,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.afrouzi.hamava.HamAvaApplication
 import com.afrouzi.hamava.MainActivity
@@ -29,6 +30,7 @@ import com.afrouzi.hamava.R
 import com.afrouzi.hamava.core.audio.AudioPipeline
 import com.afrouzi.hamava.data.model.AudioSourceType
 import com.afrouzi.hamava.data.model.DubError
+import com.afrouzi.hamava.data.model.DubNotice
 import com.afrouzi.hamava.data.model.DubSettings
 import com.afrouzi.hamava.data.model.DubStatus
 import com.afrouzi.hamava.domain.repository.SettingsRepositoryInterface
@@ -37,12 +39,13 @@ import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.util.Locale
 import javax.inject.Inject
@@ -53,8 +56,9 @@ class DubForegroundService : Service() {
     @Inject
     lateinit var settingsRepository: SettingsRepositoryInterface
 
-    private val serviceScope = CoroutineScope(Dispatchers.Main + Job())
+    private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private var audioPipeline: AudioPipeline? = null
+    private var sessionJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var floatingOverlay: FloatingOverlayManager? = null
 
@@ -69,7 +73,12 @@ class DubForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent == null) {
+            // Restarted after a kill. Capture permission is gone, so the session cannot continue.
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
             ACTION_START -> {
                 val settings = settingsRepository.getSettingsSnapshot()
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -80,6 +89,8 @@ class DubForegroundService : Service() {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA)
                 }
                 startDubbingSession(settings, resultCode, resultData)
+                // If the system kills the process, it is started once more and restores the volume.
+                return START_STICKY
             }
             ACTION_STOP -> {
                 stopDubbingSession()
@@ -88,6 +99,7 @@ class DubForegroundService : Service() {
             ACTION_PAUSE -> {
                 pauseDubbingSession()
             }
+            ACTION_SYNC -> audioPipeline?.resync("user")
             ACTION_RESUME -> {
                 resumeDubbingSession()
             }
@@ -128,12 +140,27 @@ class DubForegroundService : Service() {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
             }
-            startForeground(HamAvaApplication.NOTIFICATION_ID, notification, serviceType)
+            try {
+                startForeground(HamAvaApplication.NOTIFICATION_ID, notification, serviceType)
+            } catch (e: SecurityException) {
+                Log.e("HamAva", "Android refused the capture service: ${e.message}")
+                // Android still expects a foreground notification before the service may stop.
+                startForeground(
+                    HamAvaApplication.NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                )
+                stopDubbingSession()
+                _errorFlow.value = DubError.AudioRecordError("${e.message}")
+                stopSelf()
+                return
+            }
         } else {
             startForeground(HamAvaApplication.NOTIFICATION_ID, notification)
         }
 
         _isServiceRunning.value = true
+        _errorFlow.value = null
         Log.d("HamAva", "startDubbingSession: source=${settings.audioSource}, targetLang=${settings.targetLanguage.code}, voice=${settings.voice.id}, model=${settings.model}")
 
         // Initialize Floating Overlay if enabled
@@ -143,18 +170,18 @@ class DubForegroundService : Service() {
                 floatingOverlay = FloatingOverlayManager(
                     context = applicationContext,
                     onTogglePause = {
-                        if (_statusFlow.value == DubStatus.PAUSED) {
-                            resumeDubbingSession()
-                        } else {
-                            pauseDubbingSession()
+                        when (_statusFlow.value) {
+                            DubStatus.PAUSED -> resumeDubbingSession()
+                            DubStatus.ERROR -> startDubbingSession(settingsRepository.getSettingsSnapshot())
+                            else -> pauseDubbingSession()
                         }
                     },
+                    onSync = { audioPipeline?.resync("user") },
                     onStopSession = {
                         stopDubbingSession()
                         stopSelf()
                     },
                     onOriginalVolumeChanged = { volume ->
-                        audioPipeline?.setOriginalVolume(volume)
                         serviceScope.launch {
                             settingsRepository.updateOriginalAudioVolume(volume)
                         }
@@ -186,93 +213,97 @@ class DubForegroundService : Service() {
                         activeMediaProjection = projection
                     } catch (e: Exception) {
                         Log.e("HamAva", "MediaProjection retrieval failed: ${e.localizedMessage}", e)
-                        serviceScope.launch {
-                            _errorFlow.emit(DubError.MediaProjectionError("Media projection failed: ${e.localizedMessage}"))
-                        }
                         stopDubbingSession()
+                        _errorFlow.value = DubError.MediaProjectionError("Media projection failed: ${e.localizedMessage}")
                         stopSelf()
                         return
                     }
                 }
             } else if (activeMediaProjection == null) {
                 Log.e("HamAva", "MediaProjection permission required but not provided!")
-                serviceScope.launch {
-                    _errorFlow.emit(DubError.MediaProjectionError("Media projection permission is required"))
-                }
                 stopDubbingSession()
+                _errorFlow.value = DubError.MediaProjectionError("Media projection permission is required")
                 stopSelf()
                 return
             }
         }
 
         audioPipeline?.stop()
-        audioPipeline = AudioPipeline(settings, activeMediaProjection, applicationContext)
+        val pipeline = AudioPipeline(settings, activeMediaProjection, applicationContext)
+        audioPipeline = pipeline
+        observe(pipeline, settings)
+        pipeline.start()
+    }
 
-        serviceScope.launch {
-            audioPipeline?.status?.collect { status ->
-                Log.d("HamAva", "DubStatus updated: $status")
-                _statusFlow.value = status
-                floatingOverlay?.updateStatus(status)
-                updateNotificationForStatus(status, settings)
+    /** Mirrors one pipeline into the UI. The previous pipeline's observers are cancelled first. */
+    private fun observe(pipeline: AudioPipeline, settings: DubSettings) {
+        sessionJob?.cancel()
+        sessionJob = serviceScope.launch {
+            launch {
+                pipeline.status.collect { status ->
+                    _statusFlow.value = status
+                    floatingOverlay?.updateStatus(status)
+                    updateNotificationForStatus(status, settings)
+                }
+            }
+            launch {
+                pipeline.error.collect { error ->
+                    _errorFlow.value = error
+                    if (error != null) {
+                        val message = error.getUserMessage(settings.appLanguage == "fa")
+                        floatingOverlay?.showError(message)
+                        // The user is usually watching a video in another app.
+                        Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            launch {
+                pipeline.latency.collect { latency ->
+                    _latencyFlow.value = latency
+                    floatingOverlay?.updateLatency(latency)
+                }
+            }
+            launch {
+                pipeline.subtitle.collect { text ->
+                    _subtitleFlow.value = text
+                    floatingOverlay?.updateSubtitle(text)
+                }
+            }
+            launch {
+                pipeline.notice.collect { notice ->
+                    _noticeFlow.value = notice
+                    val isPersian = settings.appLanguage == "fa"
+                    floatingOverlay?.showNotice(notice?.getUserMessage(isPersian))
+                    notice?.getShortMessage(isPersian)?.let {
+                        Toast.makeText(applicationContext, it, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            launch { pipeline.inputRms.collect { _inputRmsFlow.value = it } }
+            launch { pipeline.outputRms.collect { _outputRmsFlow.value = it } }
+            launch {
+                settingsRepository.settingsFlow
+                    .map { it.originalAudioVolume }
+                    .distinctUntilChanged()
+                    .collect(pipeline::setOriginalVolume)
             }
         }
-
-        serviceScope.launch {
-            audioPipeline?.latency?.collect { lat ->
-                _latencyFlow.value = lat
-                floatingOverlay?.updateLatency(lat)
-            }
-        }
-
-        serviceScope.launch {
-            audioPipeline?.inputRms?.collect { rms ->
-                _inputRmsFlow.value = rms
-            }
-        }
-
-        serviceScope.launch {
-            audioPipeline?.outputRms?.collect { rms ->
-                _outputRmsFlow.value = rms
-            }
-        }
-
-        serviceScope.launch {
-            audioPipeline?.subtitle?.collect { text ->
-                _subtitleFlow.value = text
-                floatingOverlay?.updateSubtitle(text)
-            }
-        }
-
-        serviceScope.launch {
-            audioPipeline?.errors?.collect { error ->
-                Log.e("HamAva", "AudioPipeline error received: ${error.getUserMessage(false)}")
-                _errorFlow.emit(error)
-            }
-        }
-
-        audioPipeline?.start()
     }
 
     private fun pauseDubbingSession() {
         Log.d("HamAva", "pauseDubbingSession called")
         audioPipeline?.pause()
-        _statusFlow.value = DubStatus.PAUSED
-        floatingOverlay?.updateStatus(DubStatus.PAUSED)
-        val settings = settingsRepository.getSettingsSnapshot()
-        updateNotificationForStatus(DubStatus.PAUSED, settings)
     }
 
     private fun resumeDubbingSession() {
         Log.d("HamAva", "resumeDubbingSession called")
         audioPipeline?.resume()
-        _statusFlow.value = DubStatus.ACTIVE_LISTENING
-        floatingOverlay?.updateStatus(DubStatus.ACTIVE_LISTENING)
-        val settings = settingsRepository.getSettingsSnapshot()
-        updateNotificationForStatus(DubStatus.ACTIVE_LISTENING, settings)
     }
 
     private fun stopDubbingSession() {
         Log.d("HamAva", "stopDubbingSession called")
+        sessionJob?.cancel()
+        sessionJob = null
         audioPipeline?.stop()
         audioPipeline = null
         try {
@@ -294,6 +325,8 @@ class DubForegroundService : Service() {
         _outputRmsFlow.value = 0f
         _latencyFlow.value = 0L
         _subtitleFlow.value = ""
+        _errorFlow.value = null
+        _noticeFlow.value = null
 
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
@@ -376,6 +409,15 @@ class DubForegroundService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             builder.addAction(android.R.drawable.ic_media_pause, res.getString(R.string.pause_dubbing), pausePendingIntent)
+
+            val syncIntent = Intent(this, DubForegroundService::class.java).setAction(ACTION_SYNC)
+            val syncPendingIntent = PendingIntent.getService(
+                this,
+                4,
+                syncIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(android.R.drawable.ic_popup_sync, res.getString(R.string.sync_dubbing), syncPendingIntent)
         }
 
         val stopIntent = Intent(this, DubForegroundService::class.java).apply {
@@ -394,6 +436,7 @@ class DubForegroundService : Service() {
 
     override fun onDestroy() {
         stopDubbingSession()
+        serviceScope.cancel()
         super.onDestroy()
     }
 
@@ -402,6 +445,8 @@ class DubForegroundService : Service() {
         const val ACTION_STOP = "com.afrouzi.hamava.action.STOP"
         const val ACTION_PAUSE = "com.afrouzi.hamava.action.PAUSE"
         const val ACTION_RESUME = "com.afrouzi.hamava.action.RESUME"
+        /** Drops the current translation and starts at what the video plays now. */
+        const val ACTION_SYNC = "com.afrouzi.hamava.action.SYNC"
         const val ACTION_TOGGLE = "com.afrouzi.hamava.action.TOGGLE"
 
         const val EXTRA_RESULT_CODE = "extra_result_code"
@@ -427,7 +472,11 @@ class DubForegroundService : Service() {
         private val _subtitleFlow = MutableStateFlow("")
         val subtitleFlow: StateFlow<String> = _subtitleFlow.asStateFlow()
 
-        private val _errorFlow = MutableSharedFlow<DubError>(replay = 1)
-        val errorFlow: SharedFlow<DubError> = _errorFlow.asSharedFlow()
+        private val _noticeFlow = MutableStateFlow<DubNotice?>(null)
+        val noticeFlow: StateFlow<DubNotice?> = _noticeFlow.asStateFlow()
+
+        /** The problem that stopped the last session, until a new one starts. */
+        private val _errorFlow = MutableStateFlow<DubError?>(null)
+        val errorFlow: StateFlow<DubError?> = _errorFlow.asStateFlow()
     }
 }

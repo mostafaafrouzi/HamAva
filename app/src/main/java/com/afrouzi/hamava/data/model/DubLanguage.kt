@@ -10,7 +10,9 @@ data class DubLanguage(
     val code: String,
     val nameEn: String,
     val nameFa: String,
-    val flag: String
+    val flag: String,
+    /** The BCP-47 code the translation model expects, when it differs from the stored [code]. */
+    val apiCode: String = code
 ) {
     companion object {
         val PERSIAN = DubLanguage("fa", "Persian", "فارسی", "🇮🇷")
@@ -22,11 +24,11 @@ data class DubLanguage(
         val SPANISH = DubLanguage("es", "Spanish", "اسپانیایی", "🇪🇸")
         val ITALIAN = DubLanguage("it", "Italian", "ایتالیایی", "🇮🇹")
         val RUSSIAN = DubLanguage("ru", "Russian", "روسی", "🇷🇺")
-        val CHINESE = DubLanguage("zh", "Chinese (Mandarin)", "چینی", "🇨🇳")
+        val CHINESE = DubLanguage("zh", "Chinese (Mandarin)", "چینی", "🇨🇳", apiCode = "zh-Hans")
         val JAPANESE = DubLanguage("ja", "Japanese", "ژاپنی", "🇯🇵")
         val KOREAN = DubLanguage("ko", "Korean", "کره‌ای", "🇰🇷")
         val HINDI = DubLanguage("hi", "Hindi", "هندی", "🇮🇳")
-        val PORTUGUESE = DubLanguage("pt", "Portuguese", "پرتغالی", "🇧🇷")
+        val PORTUGUESE = DubLanguage("pt", "Portuguese", "پرتغالی", "🇧🇷", apiCode = "pt-BR")
         val DUTCH = DubLanguage("nl", "Dutch", "هلندی", "🇳🇱")
         val SWEDISH = DubLanguage("sv", "Swedish", "سوئدی", "🇸🇪")
         val POLISH = DubLanguage("pl", "Polish", "لهستانی", "🇵🇱")

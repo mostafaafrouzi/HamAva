@@ -8,96 +8,58 @@ package com.afrouzi.hamava.core.gemini
 
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
+import com.google.gson.JsonParseException
 import java.util.Base64
 
+/** The parts of a server message the app acts on. */
+class LiveEvent(
+    val setupComplete: Boolean,
+    val audio: List<ByteArray>,
+    val text: String?,
+    val interrupted: Boolean,
+    val goAway: Boolean
+)
+
+/** Converts between Live API JSON and app data. */
 class AudioChunkProcessor(
     private val gson: Gson = GsonBuilder().disableHtmlEscaping().create()
 ) {
+    fun toJson(message: Any): String = gson.toJson(message)
 
-    /**
-     * Converts a raw PCM 16kHz mono audio buffer into a JSON string ready to be transmitted over WebSocket.
-     */
+    /** Wraps 16 kHz mono PCM in a realtime input message. */
     fun buildRealtimeInputJson(pcmBuffer: ByteArray, length: Int): String {
-        val bytesToSend = if (length == pcmBuffer.size) pcmBuffer else pcmBuffer.copyOf(length)
-        val base64Data = Base64.getEncoder().encodeToString(bytesToSend)
-        val message = GeminiRealtimeInputMessage(
-            realtimeInput = GeminiRealtimeInput(
-                mediaChunks = listOf(
-                    GeminiMediaChunk(
-                        mimeType = "audio/pcm;rate=16000",
-                        data = base64Data
-                    )
+        val bytes = if (length == pcmBuffer.size) pcmBuffer else pcmBuffer.copyOf(length)
+        return gson.toJson(
+            GeminiRealtimeInputMessage(
+                GeminiRealtimeInput(
+                    audio = GeminiAudioBlob(data = Base64.getEncoder().encodeToString(bytes))
                 )
             )
         )
-        return gson.toJson(message)
     }
 
-    /**
-     * Extracts raw PCM 24kHz audio bytes from incoming Gemini server JSON message.
-     */
-    fun extractAudioFromResponse(jsonText: String): List<ByteArray> {
-        val audioChunks = mutableListOf<ByteArray>()
-        try {
-            val message = gson.fromJson(jsonText, GeminiServerMessage::class.java)
-            val parts = message.serverContent?.modelTurn?.parts
-            if (parts != null) {
-                for (part in parts) {
-                    val inlineData = part.inlineData
-                    val rawData = inlineData?.data
-                    if (!rawData.isNullOrBlank()) {
-                        val decodedBytes = decodeBase64Safe(rawData)
-                        if (decodedBytes.isNotEmpty()) {
-                            audioChunks.add(decodedBytes)
-                        }
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            // Log warning on malformed JSON
-        }
-        return audioChunks
+    /** Returns null for malformed messages. */
+    fun parse(json: String): LiveEvent? {
+        val message = try {
+            gson.fromJson(json, GeminiServerMessage::class.java)
+        } catch (e: JsonParseException) {
+            null
+        } ?: return null
+        val content = message.serverContent
+        return LiveEvent(
+            setupComplete = message.setupComplete != null,
+            audio = content?.modelTurn?.parts.orEmpty()
+                .mapNotNull { it.inlineData?.data }
+                .mapNotNull(::decode),
+            text = content?.outputTranscription?.text?.takeIf { it.isNotEmpty() },
+            interrupted = content?.interrupted == true,
+            goAway = message.goAway != null
+        )
     }
 
-    /**
-     * Extracts text translation / transcription parts from incoming Gemini server JSON message.
-     */
-    fun extractTextFromResponse(jsonText: String): String? {
-        try {
-            val message = gson.fromJson(jsonText, GeminiServerMessage::class.java)
-            val parts = message.serverContent?.modelTurn?.parts
-            if (parts != null) {
-                val sb = StringBuilder()
-                for (part in parts) {
-                    val txt = part.text
-                    if (!txt.isNullOrBlank()) {
-                        sb.append(txt).append(" ")
-                    }
-                }
-                if (sb.isNotEmpty()) {
-                    return sb.toString().trim()
-                }
-            }
-        } catch (e: Exception) {
-            // Ignore
-        }
-        return null
-    }
-
-    private fun decodeBase64Safe(raw: String): ByteArray {
-        val sanitized = raw.replace("\n", "").replace("\r", "").replace(" ", "").trim()
-        return try {
-            Base64.getDecoder().decode(sanitized)
-        } catch (e1: Exception) {
-            try {
-                Base64.getMimeDecoder().decode(sanitized)
-            } catch (e2: Exception) {
-                try {
-                    Base64.getUrlDecoder().decode(sanitized)
-                } catch (e3: Exception) {
-                    ByteArray(0)
-                }
-            }
-        }
+    private fun decode(base64: String): ByteArray? = try {
+        Base64.getMimeDecoder().decode(base64).takeIf { it.isNotEmpty() }
+    } catch (e: IllegalArgumentException) {
+        null
     }
 }

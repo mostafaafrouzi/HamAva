@@ -22,6 +22,7 @@ import com.afrouzi.hamava.data.model.GeminiConstants
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
@@ -31,6 +32,8 @@ class SystemAudioCapture(
     private val mediaProjection: MediaProjection,
     private val context: Context? = null,
     private val onAudioChunkCaptured: (ByteArray, Int, Float) -> Unit,
+    /** Every [SLICE_MS] of raw sound, ahead of the chunk it ends up in. */
+    private val onSlice: (pcm: ByteArray, sampleRate: Int, channels: Int) -> Unit,
     private val onError: (String) -> Unit
 ) {
 
@@ -84,7 +87,7 @@ class SystemAudioCapture(
                     )
                     if (minBufferSize <= 0) continue
 
-                    val rawChunkSize = (candidate.rate * candidate.channels * 2 * 160) / 1000
+                    val rawChunkSize = (candidate.rate * candidate.channels * 2 * GeminiConstants.CHUNK_MS) / 1000
                     val bufferSize = (minBufferSize * 2).coerceAtLeast(rawChunkSize * 4)
 
                     val record = AudioRecord.Builder()
@@ -119,42 +122,40 @@ class SystemAudioCapture(
             Log.d("HamAva", "SystemAudioCapture: startRecording successful! Native rate=$activeSampleRate, channels=$activeChannels")
 
             recordingJob = scope.launch {
-                val rawChunkSize = (activeSampleRate * activeChannels * 2 * 160) / 1000
-                val rawBuffer = ByteArray(rawChunkSize)
+                val slice = ByteArray(activeSampleRate * SLICE_MS / 1000 * activeChannels * 2)
+                val resampler = Resampler(activeSampleRate, activeChannels)
+                val chunk = ByteArray(GeminiConstants.CHUNK_BYTES)
+                var chunkFilled = 0
                 var chunkCount = 0L
 
                 while (isActive && isRecording.get()) {
-                    var bytesReadTotal = 0
-                    while (bytesReadTotal < rawBuffer.size && isActive && isRecording.get()) {
-                        val read = audioRecord?.read(
-                            rawBuffer,
-                            bytesReadTotal,
-                            rawBuffer.size - bytesReadTotal
-                        ) ?: -1
-
-                        if (read > 0) {
-                            bytesReadTotal += read
-                        } else if (read < 0) {
+                    var filled = 0
+                    while (filled < slice.size && isActive && isRecording.get()) {
+                        val read = audioRecord?.read(slice, filled, slice.size - filled) ?: -1
+                        if (read <= 0) {
                             Log.w("HamAva", "SystemAudioCapture AudioRecord.read error: $read")
+                            delay(100)
                             break
                         }
+                        filled += read
                     }
+                    if (filled < slice.size) continue
 
-                    if (bytesReadTotal > 0) {
-                        val mono16k = AudioUtils.resampleTo16kMono(
-                            rawBuffer,
-                            bytesReadTotal,
-                            activeSampleRate,
-                            activeChannels
-                        )
-                        if (mono16k.isNotEmpty()) {
-                            val rms = AudioUtils.calculateRms(mono16k, mono16k.size)
-                            chunkCount++
-                            if (chunkCount % 30L == 1L) {
-                                Log.d("HamAva", "SystemAudioCapture chunk #$chunkCount (raw=$bytesReadTotal -> 16k=${mono16k.size} bytes, rms=$rms)")
-                            }
-                            onAudioChunkCaptured(mono16k, mono16k.size, rms)
+                    onSlice(slice, activeSampleRate, activeChannels)
+                    val mono16k = resampler.process(slice, slice.size)
+                    var used = 0
+                    while (used < mono16k.size) {
+                        val count = minOf(mono16k.size - used, chunk.size - chunkFilled)
+                        mono16k.copyInto(chunk, chunkFilled, used, used + count)
+                        chunkFilled += count
+                        used += count
+                        if (chunkFilled < chunk.size) continue
+                        chunkFilled = 0
+                        val rms = AudioUtils.calculateRms(chunk, chunk.size)
+                        if (chunkCount++ % 50L == 0L) {
+                            Log.d("HamAva", "SystemAudioCapture chunk #$chunkCount rms=$rms")
                         }
+                        onAudioChunkCaptured(chunk.copyOf(), chunk.size, rms)
                     }
                 }
             }
@@ -184,4 +185,8 @@ class SystemAudioCapture(
     }
 
     fun isCapturing(): Boolean = isRecording.get()
+
+    private companion object {
+        const val SLICE_MS = 20
+    }
 }

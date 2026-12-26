@@ -8,11 +8,14 @@ package com.afrouzi.hamava.core.audio
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTimestamp
 import android.media.AudioTrack
-import android.os.Build
+import android.media.PlaybackParams
+import android.os.SystemClock
 import android.util.Log
 import com.afrouzi.hamava.core.utils.AudioUtils
 import com.afrouzi.hamava.data.model.GeminiConstants
@@ -20,11 +23,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+/**
+ * @param videoVolume controls the video's real loudness while the dub plays on [DubStream].
+ * Null when no video plays on this phone (microphone mode) or its volume is fixed; the dub then
+ * uses the media stream and can only ask other apps to duck.
+ */
 class AudioPlayer(
     private val context: Context? = null,
+    private val videoVolume: VideoVolume? = null,
     private val onOutputRmsCalculated: (Float) -> Unit,
     private val onError: (String) -> Unit
 ) {
@@ -33,14 +42,25 @@ class AudioPlayer(
     private val isPlaying = AtomicBoolean(false)
     private val isPaused = AtomicBoolean(false)
     private var volumeRatio: Float = 1.0f
+    private var matchGain: Float = 1.0f
+    private var isDubbing = false
 
     private val audioManager = context?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private var audioFocusRequest: AudioFocusRequest? = null
+    @Volatile
     private var isFocusHeld = false
 
     private val playbackScope = CoroutineScope(Dispatchers.IO + Job())
     private var playbackJob: Job? = null
-    private val playbackChannel = Channel<ByteArray>(Channel.UNLIMITED)
+    private val buffer = JitterBuffer(GeminiConstants.SAMPLE_RATE_OUT)
+
+    /** Guards the track, so that nothing old can be written after a flush. */
+    private val trackLock = Any()
+    private var framesWritten = 0L
+    private val timestamp = AudioTimestamp()
+
+    @Volatile
+    private var isHeld = false
 
     fun start(): Boolean {
         if (isPlaying.get()) return true
@@ -59,7 +79,10 @@ class AudioPlayer(
             audioTrack = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                        .setUsage(
+                            if (videoVolume != null) DubStream.USAGE
+                            else AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE
+                        )
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
@@ -82,7 +105,6 @@ class AudioPlayer(
             audioTrack?.play()
             isPlaying.set(true)
             isPaused.set(false)
-            applyDuckingForOriginalVolume()
             startPlaybackWorker()
             Log.d("HamAva", "AudioPlayer started with optimized low-latency buffer")
             return true
@@ -96,18 +118,102 @@ class AudioPlayer(
     private fun startPlaybackWorker() {
         playbackJob?.cancel()
         playbackJob = playbackScope.launch {
-            for (chunk in playbackChannel) {
-                if (!isPlaying.get() || audioTrack == null) break
-                if (isPaused.get()) continue
+            var speed = 1f
+            var frameCount = 0
+            var loudest = 0f
+            while (isPlaying.get()) {
+                val frame = if (isPaused.get() || isHeld) null else buffer.poll(SystemClock.elapsedRealtime())
+                if (frame == null) {
+                    delay(IDLE_POLL_MS)
+                    continue
+                }
+                val pcm = AudioUtils.applyGain(frame.pcm, frame.pcm.size, volumeRatio.coerceAtLeast(1f))
                 try {
-                    val processedBytes = AudioUtils.applyGain(chunk, chunk.size, volumeRatio)
-                    val rms = AudioUtils.calculateRms(processedBytes, processedBytes.size)
-                    onOutputRmsCalculated(rms)
-                    audioTrack?.write(processedBytes, 0, processedBytes.size, AudioTrack.WRITE_BLOCKING)
-                } catch (e: Exception) {
-                    // Ignore track error on teardown
+                    if (buffer.speed != speed) {
+                        speed = buffer.speed
+                        audioTrack?.playbackParams = PlaybackParams().setSpeed(speed).setPitch(1f)
+                        Log.d("HamAva", "AudioPlayer: speed $speed, backlog ${buffer.backlogMs} ms")
+                    }
+                    writeWhenCurrent(frame, pcm)
+                } catch (e: IllegalStateException) {
+                    Log.w("HamAva", "AudioPlayer: ${e.message}")
+                    delay(IDLE_POLL_MS)
+                }
+                loudest = maxOf(loudest, frame.rms)
+                if (++frameCount % FRAMES_PER_REPORT == 0) {
+                    onOutputRmsCalculated(loudest)
+                    loudest = 0f
                 }
             }
+        }
+    }
+
+    /** Waits out a hold with the frame in hand, unless the scene it belongs to is over. */
+    private suspend fun writeWhenCurrent(frame: JitterBuffer.Frame, pcm: ByteArray) {
+        while (isPlaying.get() && !isPaused.get()) {
+            synchronized(trackLock) {
+                if (frame.epoch != buffer.epoch) return
+                if (!isHeld) {
+                    val written = audioTrack?.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING) ?: 0
+                    if (written > 0) framesWritten += written / 2
+                    return
+                }
+            }
+            delay(IDLE_POLL_MS)
+        }
+    }
+
+    /** How long a sample that arrives now will wait before it is heard. */
+    fun playoutDelayMs(): Long = synchronized(trackLock) {
+        val track = audioTrack ?: return 0
+        val framesPerMs = GeminiConstants.SAMPLE_RATE_OUT / 1_000
+        try {
+            val head = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+            val queuedMs = (framesWritten - head).coerceIn(0, track.bufferSizeInFrames.toLong()) / framesPerMs
+            // Mixer, codec and Bluetooth: what has left the track but is not audible yet.
+            val outputMs = if (track.getTimestamp(timestamp)) {
+                val sinceMs = (System.nanoTime() - timestamp.nanoTime) / 1_000_000
+                ((head - timestamp.framePosition) / framesPerMs - sinceMs).coerceIn(0, MAX_OUTPUT_DELAY_MS)
+            } else {
+                0
+            }
+            buffer.backlogMs + queuedMs + outputMs
+        } catch (e: IllegalStateException) {
+            0
+        }
+    }
+
+    /** Fades out and drops all sound of earlier epochs, including what the track already holds. */
+    fun startEpoch(epoch: Int) {
+        buffer.startEpoch(epoch)
+        dropTrackAudio()
+    }
+
+    /** Stops the sound for a moment without losing it, while it is unclear whether the video jumped. */
+    fun setHeld(held: Boolean) = synchronized(trackLock) {
+        if (isHeld == held) return@synchronized
+        isHeld = held
+        if (isPaused.get()) return@synchronized
+        try {
+            if (held) audioTrack?.pause() else audioTrack?.play()
+        } catch (e: IllegalStateException) {
+            // The track is being torn down.
+        }
+    }
+
+    private fun dropTrackAudio() = synchronized(trackLock) {
+        isHeld = false
+        try {
+            audioTrack?.setVolume(0f)
+            // The mixer ramps to the new volume, which avoids a click.
+            SystemClock.sleep(FADE_MS)
+            audioTrack?.pause()
+            audioTrack?.flush()
+            framesWritten = 0
+            applyTrackVolume()
+            if (isPlaying.get() && !isPaused.get()) audioTrack?.play()
+        } catch (e: IllegalStateException) {
+            // The track is being torn down.
         }
     }
 
@@ -115,133 +221,93 @@ class AudioPlayer(
 
     fun setOriginalAudioVolume(ratio: Float) {
         originalVolumeRatio = ratio.coerceIn(0f, 1f)
-        if (isPlaying.get() && !isPaused.get()) {
-            applyDuckingForOriginalVolume()
-        }
+        if (!isDubbing) return
+        if (videoVolume != null) videoVolume.setRatio(originalVolumeRatio) else applyDucking()
     }
 
-    private fun applyDuckingForOriginalVolume() {
-        if (originalVolumeRatio >= 0.85f) {
-            // User wants original audio loud/normal -> abandon ducking
-            abandonDuckingFocus()
-        } else if (originalVolumeRatio <= 0.05f) {
-            // User wants original audio completely muted -> request exclusive transient focus
-            requestExclusiveFocus()
-        } else {
-            // Standard ducking
-            requestDuckingFocus()
-        }
+    /** Lowers the video. Call it only while a translation is really coming. */
+    @Synchronized
+    fun beginDubbing() {
+        if (!isPlaying.get() || isPaused.get()) return
+        isDubbing = true
+        if (videoVolume != null) videoVolume.engage(originalVolumeRatio, volumeListener) else applyDucking()
     }
 
-    private fun requestExclusiveFocus() {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build()
-                    )
-                    .build()
-                audioManager?.requestAudioFocus(req)
-                isFocusHeld = true
+    /** Gives the user their own volume back. */
+    @Synchronized
+    fun endDubbing() {
+        if (!isDubbing) return
+        isDubbing = false
+        videoVolume?.release()
+        abandonDuckingFocus()
+    }
+
+    private val volumeListener = object : VideoVolume.Listener {
+        override fun onDubGain(gain: Float) {
+            matchGain = gain
+            applyTrackVolume()
+        }
+
+        override fun onOutputChanged(device: AudioDeviceInfo?) {
+            try {
+                audioTrack?.preferredDevice = device
+            } catch (e: Exception) {
+                // The track is being torn down.
             }
-        } catch (e: Exception) {
-            // Ignore
         }
     }
 
+    private fun applyDucking() {
+        // Never ask for exclusive focus: many players pause on it, which would end the dubbing.
+        if (originalVolumeRatio >= 0.85f) abandonDuckingFocus() else requestDuckingFocus()
+    }
+
+    @Synchronized
     private fun requestDuckingFocus() {
         if (isFocusHeld) return
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                if (audioFocusRequest == null) {
-                    audioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-                        .setAudioAttributes(
-                            AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                                .build()
-                        )
-                        .setAcceptsDelayedFocusGain(true)
-                        .setWillPauseWhenDucked(false)
-                        .setOnAudioFocusChangeListener { focusChange ->
-                            if (focusChange == AudioManager.AUDIOFOCUS_LOSS ||
-                                focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT ||
-                                focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
-                                isFocusHeld = false
-                            }
-                        }
-                        .build()
-                }
-                val res = audioFocusRequest?.let { audioManager?.requestAudioFocus(it) }
-                Log.d("HamAva", "AudioPlayer: requestAudioFocus (O+) result = $res")
-                if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-                    isFocusHeld = true
-                }
-            } else {
-                @Suppress("DEPRECATION")
-                val res = audioManager?.requestAudioFocus(
-                    { focusChange ->
-                        if (focusChange == AudioManager.AUDIOFOCUS_LOSS ||
-                            focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT ||
-                            focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
-                            isFocusHeld = false
-                        }
-                    },
-                    AudioManager.STREAM_MUSIC,
-                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
-                )
-                Log.d("HamAva", "AudioPlayer: requestAudioFocus legacy result = $res")
-                if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-                    isFocusHeld = true
-                }
+        val request = audioFocusRequest ?: AudioFocusRequest
+            .Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setWillPauseWhenDucked(false)
+            .setOnAudioFocusChangeListener { change ->
+                if (change != AudioManager.AUDIOFOCUS_GAIN) isFocusHeld = false
             }
-        } catch (e: Exception) {
-            Log.w("HamAva", "AudioPlayer: requestAudioFocus exception: ${e.localizedMessage}")
-        }
+            .build()
+            .also { audioFocusRequest = it }
+        isFocusHeld = audioManager?.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
     }
 
+    /** Always abandons, because a request that lost focus still waits in the system's stack. */
+    @Synchronized
     private fun abandonDuckingFocus() {
-        if (!isFocusHeld) return
-        try {
-            Log.d("HamAva", "AudioPlayer: abandonAudioFocus")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                audioFocusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
-            } else {
-                @Suppress("DEPRECATION")
-                audioManager?.abandonAudioFocus(null)
-            }
-        } catch (e: Exception) {
-            // Ignore
-        } finally {
-            isFocusHeld = false
-        }
+        audioFocusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
+        audioFocusRequest = null
+        isFocusHeld = false
     }
 
-    fun playChunk(pcm24kBytes: ByteArray) {
-        if (!isPlaying.get() || isPaused.get() || audioTrack == null || pcm24kBytes.size < 64) return
+    fun playChunk(pcm24kBytes: ByteArray, epoch: Int) {
+        if (!isPlaying.get() || isPaused.get() || audioTrack == null) return
+        if (videoVolume == null && isDubbing && !isFocusHeld) applyDucking()
+        buffer.offer(pcm24kBytes, epoch, SystemClock.elapsedRealtime())
+    }
 
-        if (!isFocusHeld) {
-            applyDuckingForOriginalVolume()
-        }
-        Log.d("HamAva", "AudioPlayer: enqueuing chunk (${pcm24kBytes.size} bytes)")
-        playbackChannel.trySend(pcm24kBytes)
+    /** Drops translated audio that has not been played yet. */
+    fun flush() {
+        buffer.clear()
+        dropTrackAudio()
     }
 
     fun pause() {
         if (!isPlaying.get() || isPaused.get()) return
         Log.d("HamAva", "AudioPlayer: pause")
         isPaused.set(true)
-        while (playbackChannel.tryReceive().isSuccess) {}
-        abandonDuckingFocus()
-        try {
-            audioTrack?.pause()
-            audioTrack?.flush()
-        } catch (e: Exception) {
-            // Ignore
-        }
+        flush()
+        endDubbing()
     }
 
     fun resume() {
@@ -250,7 +316,6 @@ class AudioPlayer(
         isPaused.set(false)
         try {
             audioTrack?.play()
-            applyDuckingForOriginalVolume()
         } catch (e: Exception) {
             // Ignore
         }
@@ -258,8 +323,13 @@ class AudioPlayer(
 
     fun setVolume(volume: Float) {
         volumeRatio = volume.coerceIn(0f, 1.5f)
+        applyTrackVolume()
+    }
+
+    /** Anything above 100% is amplified in the samples, because a track cannot exceed 1. */
+    private fun applyTrackVolume() {
         try {
-            audioTrack?.setVolume(volume.coerceIn(0f, 1f))
+            audioTrack?.setVolume(volumeRatio.coerceAtMost(1f) * matchGain)
         } catch (e: Exception) {
             // Ignore
         }
@@ -270,19 +340,21 @@ class AudioPlayer(
         isPaused.set(false)
         playbackJob?.cancel()
         playbackJob = null
-        while (playbackChannel.tryReceive().isSuccess) {}
-        abandonDuckingFocus()
-        try {
-            audioTrack?.pause()
-            audioTrack?.flush()
-            audioTrack?.stop()
+        flush()
+        endDubbing()
+        synchronized(trackLock) {
             audioTrack?.release()
-        } catch (e: Exception) {
-            // Ignore
+            audioTrack = null
         }
-        audioTrack = null
     }
 
     fun isPlaying(): Boolean = isPlaying.get()
     fun isPaused(): Boolean = isPaused.get()
+
+    private companion object {
+        const val IDLE_POLL_MS = 5L
+        const val FADE_MS = 15L
+        const val FRAMES_PER_REPORT = 5
+        const val MAX_OUTPUT_DELAY_MS = 500L
+    }
 }

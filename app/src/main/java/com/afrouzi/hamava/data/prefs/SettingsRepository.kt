@@ -67,6 +67,7 @@ class SettingsRepository @Inject constructor(
         val apiKey = if (savedApiKey.isNotBlank()) {
             savedApiKey
         } else {
+            // Always empty in release builds; see app/build.gradle.kts.
             val defaultKey = com.afrouzi.hamava.BuildConfig.DEFAULT_GEMINI_API_KEY
             if (defaultKey.isNotBlank()) {
                 securePrefs.edit().putString(KEY_API_KEY, defaultKey).apply()
@@ -83,12 +84,7 @@ class SettingsRepository @Inject constructor(
 
         val targetLangCode = generalPrefs.getString(KEY_TARGET_LANG, "fa") ?: "fa"
         val voiceId = generalPrefs.getString(KEY_VOICE_ID, GeminiVoice.AOEDE.id) ?: GeminiVoice.AOEDE.id
-        val savedModel = generalPrefs.getString(KEY_MODEL, GeminiConstants.DEFAULT_MODEL) ?: GeminiConstants.DEFAULT_MODEL
-        val model = if (savedModel.contains("exp") || savedModel.contains("2.0") || savedModel.isBlank()) {
-            GeminiConstants.DEFAULT_MODEL
-        } else {
-            savedModel
-        }
+        val model = readModel()
         val audioSourceStr = generalPrefs.getString(KEY_AUDIO_SOURCE, AudioSourceType.SYSTEM.name) ?: AudioSourceType.SYSTEM.name
         val appTheme = generalPrefs.getString(KEY_APP_THEME, "system") ?: "system"
         val appLang = generalPrefs.getString(KEY_APP_LANG, "fa") ?: "fa"
@@ -132,6 +128,19 @@ class SettingsRepository @Inject constructor(
             proxyHost = proxyHost,
             proxyPort = proxyPort
         )
+    }
+
+    /** Moves everyone to the current default model once; a later choice by the user is kept. */
+    private fun readModel(): String {
+        val saved = generalPrefs.getString(KEY_MODEL, null)
+        val isKnown = GeminiConstants.AVAILABLE_MODELS.any { it.first == saved }
+        val alreadyMigrated = generalPrefs.getInt(KEY_MODEL_GENERATION, 0) >= MODEL_GENERATION
+        if (saved != null && isKnown && alreadyMigrated) return saved
+        generalPrefs.edit()
+            .putString(KEY_MODEL, GeminiConstants.DEFAULT_MODEL)
+            .putInt(KEY_MODEL_GENERATION, MODEL_GENERATION)
+            .apply()
+        return GeminiConstants.DEFAULT_MODEL
     }
 
     override fun getSettingsSnapshot(): DubSettings = _settingsFlow.value
@@ -242,6 +251,10 @@ class SettingsRepository @Inject constructor(
         private const val KEY_TARGET_LANG = "target_language"
         private const val KEY_VOICE_ID = "voice_id"
         private const val KEY_MODEL = "gemini_model"
+        private const val KEY_MODEL_GENERATION = "gemini_model_generation"
+
+        /** Raise this when the default model changes and existing users should follow. */
+        private const val MODEL_GENERATION = 4
         private const val KEY_AUDIO_SOURCE = "audio_source"
         private const val KEY_APP_THEME = "app_theme"
         private const val KEY_APP_LANG = "app_language"

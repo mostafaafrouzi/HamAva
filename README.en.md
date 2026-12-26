@@ -6,7 +6,7 @@ A modern, free, and open-source Android application for **AI-powered real-time l
 
 <div dir="ltr" align="center">
 
-`Version 1.0.0` · Android 10+ (API 29+) · Package: `com.afrouzi.hamava` · Apache 2.0 License
+`Version 1.2.0` · Android 10+ (API 29+) · Package: `com.afrouzi.hamava` · Apache 2.0 License
 
 </div>
 
@@ -32,11 +32,13 @@ Capture internal app audio (YouTube, Instagram, video players, browsers, podcast
 ### 2. Live Spoken Microphone Dubbing
 Switch seamlessly to microphone input for face-to-face meetings, lectures, academic webinars, and voice conversations. Equipped with hardware Acoustic Echo Cancellation (AEC) and silence detection to eliminate audio loopback and minimize bandwidth and API quota consumption.
 
-### 3. Background Video Volume Ducking
-Avoid confusing dual-audio playback while watching foreign videos. HamAva provides an adjustable volume slider (0% to 100%) to duck or completely mute the original foreign language audio so that the translated speech is crystal clear.
+### 3. Real Video Volume Control
+While dubbing, the slider sets the real loudness of the video from 0 to 100 percent, and the dub plays as loud as your phone's media volume was. Your volume comes back when you pause or exit. The dub uses the alarm channel, so alarms may be louder for that time.
+
+HamAva also notices when you skip back or forward and drops the translation of the old scene. For exact detection, grant the optional "notification access" permission from HamAva's settings. HamAva does not read notifications; it only sees the player's position and title. Without it, detection is approximate, and the **Sync** button in the floating panel helps.
 
 ### 4. Custom Languages, Voice Actors, and Tones
-- **70+ Target Languages:** Bidirectional translation across Persian, English, Arabic, Turkish, German, French, Spanish, Russian, Chinese, Japanese, Korean, Hindi, and more.
+- **23 Target Languages:** Including Persian, English, Arabic, Turkish, German, French, Spanish, Russian, Chinese, Japanese, Korean and Hindi. The source language is detected automatically.
 - **Natural Voice Actors:** Choose from 6 expressive Google AI voices (Aoede, Charon, Fenrir, Kore, Puck, Zephyr).
 - **Dubbing Tones:** Tailor the translation register:
   - *Colloquial:* Everyday conversational idioms for movies and social media.
@@ -47,7 +49,7 @@ Avoid confusing dual-audio playback while watching foreign videos. HamAva provid
 A lightweight floating widget that remains accessible on top of any video player. Features in-place **Pause** and **Resume** buttons, complete exit control, and volume sliders without leaving your active application. Synchronized live text subtitles are transcribed on-screen alongside the synthesized audio.
 
 ### 6. Fallback API Keys Rotation
-Never get interrupted by HTTP 429 quota limits. Configure multiple backup Google Gemini API keys. HamAva automatically tests connections, monitors key health, and seamlessly fails over to backup keys if quota limits are encountered.
+Add several Google Gemini API keys. If the active key is invalid or runs out of quota, HamAva reconnects with the next one. The test button checks each key with a real connection.
 
 ### 7. Anti-Sanction Local Proxy (SOCKS5 & HTTP)
 Route WebSocket connections through local proxies (such as v2ray or Clash on port 10808) to circumvent geographic restrictions and maintain high reliability.
@@ -102,7 +104,7 @@ Kotlin · Jetpack Compose · Material 3 · Hilt · Coroutines & Flow · OkHttp (
 | Package Name | `com.afrouzi.hamava` |
 | minSdk / targetSdk / compileSdk | 29 / 35 / 35 |
 | AGP / Kotlin | 8.7.3 / 2.0.21 |
-| versionName / versionCode | 1.0.0 / 1 |
+| versionName / versionCode | 1.2.0 / 3 |
 
 </div>
 

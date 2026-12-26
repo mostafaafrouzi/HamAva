@@ -22,10 +22,8 @@ android {
         applicationId = "com.afrouzi.hamava"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
-        val defaultApiKey = keystoreProperties.getProperty("geminiApiKey", System.getenv("GEMINI_API_KEY") ?: "")
-        buildConfigField("String", "DEFAULT_GEMINI_API_KEY", "\"$defaultApiKey\"")
+        versionCode = 3
+        versionName = "1.2.0"
     }
 
     flavorDimensions += "market"
@@ -59,8 +57,12 @@ android {
         debug {
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
+            // The developer's own key, for debug builds only. A key in a release APK can be extracted.
+            val debugApiKey = keystoreProperties.getProperty("geminiApiKey") ?: System.getenv("GEMINI_API_KEY") ?: ""
+            buildConfigField("String", "DEFAULT_GEMINI_API_KEY", "\"$debugApiKey\"")
         }
         release {
+            buildConfigField("String", "DEFAULT_GEMINI_API_KEY", "\"\"")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -145,5 +147,6 @@ dependencies {
 
     // Testing
     testImplementation("junit:junit:4.13.2")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
 }

@@ -26,16 +26,17 @@
     <string name="status_error">خطا در برقراری ارتباط</string>
     <string name="status_paused">متوقف موقت</string>
     <string name="original_volume_label">میزان صدای ویدیوی اصلی (پشت‌زمینه)</string>
-    <string name="original_volume_desc">کاهش یا قطع صدای زبان اصلی جهت شنیده شدن واضح دوبله فارسی</string>
+    <string name="original_volume_desc">کاهش یا قطع صدای زبان اصلی جهت شنیده شدن واضح دوبله</string>
     <string name="low_latency_title">حالت فوق سریع (تأخیر حداقلی)</string>
-    <string name="low_latency_desc">کاهش اندازه بافر به ۱۰۰ میلی‌ثانیه برای کمترین تأخیر ممکن در دوبله زنده</string>
+    <string name="low_latency_desc">ترجمه با عبارت‌های کوتاه، بدون صبر کردن برای کامل شدن جمله</string>
     <string name="latency_label">تأخیر (Latency)</string>
-    <string name="latency_ms">%d میلی‌ثانیه</string>
+    <string name="latency_seconds">%.1f ثانیه</string>
+    <string name="open_settings">باز کردن تنظیمات</string>
     <string name="no_api_key_banner">کلید API جمینای تنظیم نشده است. جهت وارد کردن کلید اینجا ضربه بزنید.</string>
     <string name="system_audio_warning">دوبله صدای سیستم از برنامه‌های پشتیبانی‌شده در اندروید ۱۰ به بالا صدا را دریافت می‌کند. برنامه‌های محافظت‌شده (مثل نتفلیکس و اسپاتیفای) اجازه ضبط نمی‌دهند.</string>
     <string name="overlay_banner">جهت نمایش دکمه کنترل شناور روی سایر برنامه‌ها هنگام تماشای ویدیو، مجوز را صادر کنید.</string>
     <string name="overlay_grant_btn">فعال‌سازی مجوز</string>
-    <string name="live_subtitles_label">زیرنویس همزمان فارسی</string>
+    <string name="live_subtitles_label">زیرنویس همزمان</string>
     <string name="dub_tone_label">لحن ترجمه و دوبله</string>
 
     <!-- Settings Screen -->
@@ -47,7 +48,9 @@
     <string name="paste_key">جای‌گذاری از کلیپ‌بورد</string>
     <string name="test_connection">بررسی و تست اتصال</string>
     <string name="testing_connection">در حال بررسی اتصال…</string>
-    <string name="connection_success">کلید API معتبر است و ارتباط با موفقیت برقرار شد!</string>
+    <string name="connection_success">کلید کار می‌کند و دوبله زنده آماده است.</string>
+    <string name="fallback_keys_valid">%1$d کلید از %2$d کلید پشتیبان کار می‌کند</string>
+    <string name="fallback_keys_empty">هیچ کلید پشتیبانی وارد نشده است</string>
     <string name="connection_failed">خطا در اتصال. لطفاً صحت کلید API را بررسی فرمایید.</string>
     <string name="save_settings">ذخیره تنظیمات</string>
     <string name="settings_saved">تنظیمات با موفقیت ذخیره شد</string>
@@ -55,7 +58,7 @@
     <!-- Multi API Keys -->
     <string name="fallback_keys_title">کلیدهای پشتیبان API (جلوگیری از اتمام سهمیه)</string>
     <string name="fallback_keys_hint">کلیدهای اضافی (هر کلید در یک خط)</string>
-    <string name="fallback_keys_desc">در صورت بروز خطای محدودیت سهمیه (429 Too Many Requests)، برنامه بلافاصله بدون توقف دوبله به کلید بعدی سوئیچ می‌کند.</string>
+    <string name="fallback_keys_desc">اگر کلید فعال نامعتبر باشد یا سهمیه‌اش تمام شود، برنامه با کلید بعدی دوباره وصل می‌شود.</string>
 
     <!-- Gemini Model & Voice -->
     <string name="gemini_model_title">مدل جمینای (Gemini Model)</string>
@@ -70,7 +73,7 @@
     <string name="subtitles_title">زیرنویس زنده همزمان</string>
     <string name="subtitles_desc">نمایش متن ترجمه‌شده گفتار همگام با صدای دوبله</string>
     <string name="dub_tone_title">لحن ترجمه</string>
-    <string name="dub_tone_desc">تنظیم ادبیات و لحن صحبت گوینده فارسی</string>
+    <string name="dub_tone_desc">تنظیم ادبیات و لحن صحبت گوینده</string>
 
     <!-- Audio Engineering -->
     <string name="audio_eng_title">مهندسی صدا و بهینه‌سازی</string>
@@ -148,4 +151,8 @@
     <string name="permission_audio_desc">جهت ضبط صدای محیط و گفتار و ترجمه همزمان، هم‌آوا نیازمند دسترسی به میکروفون دستگاه است.</string>
     <string name="grant_permission">اعطای مجوز</string>
     <string name="permission_denied">مجوز صادر نشد. لطفاً در تنظیمات سیستم اجازه دسترسی را فعال فرمایید.</string>
+    <string name="sync_dubbing">همگام‌سازی</string>
+    <string name="media_access_title">تشخیص دقیق عقب و جلو زدن ویدیو</string>
+    <string name="media_access_desc">اختیاری. وقتی ویدیو را عقب یا جلو می‌زنید، ترجمه صحنه قبل فوری قطع می‌شود. نام این مجوز در اندروید «دسترسی به اعلان‌ها» است، ولی هم‌آوا اعلان‌ها را نمی‌خواند. فقط موقعیت و عنوان پخش‌کننده را می‌بیند و آن را جایی نمی‌فرستد.</string>
+    <string name="media_access_service">هم‌آوا: تشخیص عقب و جلو زدن ویدیو</string>
 </resources>

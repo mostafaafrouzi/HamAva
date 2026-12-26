@@ -8,33 +8,35 @@ package com.afrouzi.hamava.core.audio
 
 import android.content.Context
 import android.media.projection.MediaProjection
-import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
+import com.afrouzi.hamava.core.gemini.AndroidNetworkMonitor
 import com.afrouzi.hamava.core.gemini.GeminiLiveSession
+import com.afrouzi.hamava.core.gemini.LiveFailure
+import com.afrouzi.hamava.core.media.BlockedSourceDetector
+import com.afrouzi.hamava.core.media.CutDetector
+import com.afrouzi.hamava.core.media.MediaWatcher
+import com.afrouzi.hamava.core.subtitle.SubtitleAssembler
 import com.afrouzi.hamava.core.utils.AudioUtils
 import com.afrouzi.hamava.data.model.AudioSourceType
 import com.afrouzi.hamava.data.model.DubError
+import com.afrouzi.hamava.data.model.DubNotice
 import com.afrouzi.hamava.data.model.DubSettings
 import com.afrouzi.hamava.data.model.DubStatus
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableSharedFlow
+import com.afrouzi.hamava.data.model.GeminiConstants
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** Connects audio capture, the translation session and playback for one dubbing session. */
 class AudioPipeline(
-    private var settings: DubSettings,
-    private val mediaProjection: MediaProjection? = null,
-    private val context: Context? = null
+    private val settings: DubSettings,
+    private val mediaProjection: MediaProjection?,
+    private val context: Context
 ) {
-
-    private val pipelineScope = CoroutineScope(Dispatchers.IO)
-
     private val _status = MutableStateFlow(DubStatus.IDLE)
     val status: StateFlow<DubStatus> = _status.asStateFlow()
 
@@ -50,196 +52,300 @@ class AudioPipeline(
     private val _subtitle = MutableStateFlow("")
     val subtitle: StateFlow<String> = _subtitle.asStateFlow()
 
-    private val _errors = MutableSharedFlow<DubError>(replay = 1)
-    val errors: SharedFlow<DubError> = _errors.asSharedFlow()
+    private val _error = MutableStateFlow<DubError?>(null)
+    val error: StateFlow<DubError?> = _error.asStateFlow()
 
-    private var geminiSession: GeminiLiveSession? = null
+    private val _notice = MutableStateFlow<DubNotice?>(null)
+    /** A problem the user can solve while the session goes on. */
+    val notice: StateFlow<DubNotice?> = _notice.asStateFlow()
+
+    private var session: GeminiLiveSession? = null
     private var micCapture: AudioCapture? = null
     private var systemCapture: SystemAudioCapture? = null
     private var player: AudioPlayer? = null
 
     private val isRunning = AtomicBoolean(false)
-    private var silentFramesCount = 0
+    private val isPaused = AtomicBoolean(false)
+
+    /** Without a translation the user should at least hear the video again. */
+    private val handler = Handler(Looper.getMainLooper())
+    private val endDubbingOnOutage = Runnable { player?.endDubbing() }
+
+    private val silenceGate = SilenceGate()
+    private val latencyMeter = LatencyMeter()
+    private val subtitles = SubtitleAssembler()
+
+    private val mediaWatcher = MediaWatcher(context) { resync("player position") }
+    private var cutDetector: CutDetector? = null
+    private val blockedDetector = BlockedSourceDetector()
+
+    @Volatile
+    private var epoch = 0
+
+    @Volatile
+    private var lastResyncAt = 0L
+
+    @Volatile
+    private var heardSignal = false
+
+    @Volatile
+    private var isConnected = false
+
+    private val watchSource = object : Runnable {
+        override fun run() {
+            mediaWatcher.startIfAllowed()
+            checkBlockedSource()
+            handler.postDelayed(this, SOURCE_CHECK_MS)
+        }
+    }
+
+    @Volatile
+    private var lastVoiceOutAt = 0L
 
     fun start(): Boolean {
-        if (isRunning.get()) return true
+        if (!isRunning.compareAndSet(false, true)) return true
+        Log.d(TAG, "Pipeline starting: source=${settings.audioSource}, target=${settings.targetLanguage.code}")
 
-        Log.d("HamAva", "AudioPipeline starting: source=${settings.audioSource}, targetLang=${settings.targetLanguage.code}")
-
-        if (settings.apiKey.isBlank()) {
-            Log.e("HamAva", "AudioPipeline: ApiKey is blank!")
-            emitError(DubError.ApiKeyMissing)
-            return false
+        if (settings.apiKey.isBlank() && settings.fallbackApiKeys.none { it.isNotBlank() }) {
+            return failStart(DubError.ApiKeyMissing)
         }
 
-        // 1. Initialize Player
-        player = AudioPlayer(
+        val newPlayer = AudioPlayer(
             context = context,
-            onOutputRmsCalculated = { rms ->
-                _outputRms.value = rms
-            },
-            onError = { msg ->
-                Log.e("HamAva", "AudioPlayer error: $msg")
-                emitError(DubError.AudioTrackError(msg))
-            }
+            videoVolume = VideoVolume.get(context)
+                .takeIf { settings.audioSource == AudioSourceType.SYSTEM && it.isSupported },
+            onOutputRmsCalculated = ::onOutput,
+            onError = { Log.e(TAG, "AudioPlayer error: $it") }
         )
-        if (player?.start() != true) {
-            Log.e("HamAva", "AudioPlayer failed to start!")
-            emitError(DubError.AudioTrackError("Playback initialization failed"))
-            stop()
-            return false
-        }
-        player?.setVolume(settings.dubVolumeRatio)
-        player?.setOriginalAudioVolume(settings.originalAudioVolume)
+        player = newPlayer
+        if (!newPlayer.start()) return failStart(DubError.AudioTrackError("Playback initialization failed"))
+        newPlayer.setVolume(settings.dubVolumeRatio)
+        newPlayer.setOriginalAudioVolume(settings.originalAudioVolume)
 
-        // 2. Initialize Gemini Live Session
-        geminiSession = GeminiLiveSession(
+        if (!startCapture()) return false
+
+        session = GeminiLiveSession(
             settings = settings,
-            onAudioReceived = { chunk24k ->
-                if (!isPaused.get()) {
-                    player?.playChunk(chunk24k)
-                }
-            },
-            onTextReceived = { text ->
-                if (!isPaused.get()) {
-                    _subtitle.value = text
-                }
-            },
-            onStatusChanged = { status ->
-                if (!isPaused.get()) {
-                    _status.value = status
-                }
-            },
-            onLatencyUpdated = { lat ->
-                _latency.value = lat
-            },
-            onError = { error ->
-                emitError(error)
-            }
-        )
-        geminiSession?.connect()
-
-        // 3. Initialize Audio Capture (Microphone or System Audio)
-        if (settings.audioSource == AudioSourceType.SYSTEM) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mediaProjection != null) {
-                Log.d("HamAva", "AudioPipeline: Initializing SystemAudioCapture with MediaProjection")
-                systemCapture = SystemAudioCapture(
-                    mediaProjection = mediaProjection,
-                    context = context,
-                    onAudioChunkCaptured = { chunk, length, rms ->
-                        handleAudioChunk(chunk, length, rms)
-                    },
-                    onError = { msg ->
-                        Log.e("HamAva", "SystemAudioCapture error: $msg")
-                        emitError(DubError.AudioRecordError(msg))
-                    }
-                )
-                if (systemCapture?.start() != true) {
-                    emitError(DubError.AudioRecordError("System audio capture failed to start"))
-                    stop()
-                    return false
-                }
-            } else {
-                emitError(DubError.MediaProjectionError("MediaProjection is required for system audio"))
-                stop()
-                return false
-            }
-        } else {
-            micCapture = AudioCapture(
-                enableAec = settings.enableAec,
-                onAudioChunkCaptured = { chunk, length, rms ->
-                    handleAudioChunk(chunk, length, rms)
-                },
-                onError = { msg ->
-                    emitError(DubError.AudioRecordError(msg))
-                }
-            )
-            if (micCapture?.start() != true) {
-                emitError(DubError.AudioRecordError("Microphone capture failed to start"))
-                stop()
-                return false
-            }
-        }
-
-        isRunning.set(true)
+            listener = SessionListener(),
+            networkMonitor = AndroidNetworkMonitor(context)
+        ).also { it.connect() }
         return true
     }
 
-    private val isPaused = AtomicBoolean(false)
+    private fun startCapture(): Boolean {
+        if (settings.audioSource == AudioSourceType.SYSTEM) {
+            val projection = mediaProjection
+                ?: return failStart(DubError.MediaProjectionError("MediaProjection is required for system audio"))
+            val capture = SystemAudioCapture(
+                mediaProjection = projection,
+                context = context,
+                onAudioChunkCaptured = ::onCaptured,
+                onSlice = ::onSourceSlice,
+                onError = { Log.e(TAG, "System capture error: $it") }
+            )
+            systemCapture = capture
+            handler.post(watchSource)
+            return capture.start() ||
+                failStart(DubError.AudioRecordError("System audio capture failed to start"))
+        }
+        val capture = AudioCapture(
+            enableAec = settings.enableAec,
+            onAudioChunkCaptured = ::onCaptured,
+            onError = { Log.e(TAG, "Microphone error: $it") }
+        )
+        micCapture = capture
+        return capture.start() || failStart(DubError.AudioRecordError("Microphone capture failed to start"))
+    }
 
-    private fun handleAudioChunk(chunk: ByteArray, length: Int, rms: Float) {
-        if (isPaused.get()) return
+    private fun failStart(error: DubError): Boolean {
+        Log.e(TAG, "Pipeline could not start: ${error.getUserMessage(false)}")
+        stop()
+        _error.value = error
+        _status.value = DubStatus.ERROR
+        return false
+    }
+
+    private fun onCaptured(chunk: ByteArray, length: Int, rms: Float) {
+        if (!isRunning.get() || isPaused.get()) return
+        val now = SystemClock.elapsedRealtime()
+        val isVoice = silenceGate.isVoice(rms)
         _inputRms.value = rms
-        if (settings.silenceSuppression) {
-            val isVoice = AudioUtils.isVoiceActive(rms, threshold = 0.0035f)
-            if (!isVoice) {
-                silentFramesCount++
-                // Send keepalive heartbeat once every 12 frames (~2 seconds of silence)
-                if (silentFramesCount % 12 != 1) {
-                    return
-                }
-            } else {
-                silentFramesCount = 0
+        latencyMeter.onInput(isVoice, now - GeminiConstants.CHUNK_MS)
+        if (now - lastVoiceOutAt > SPEAKING_HOLD_MS) {
+            _status.compareAndSet(DubStatus.ACTIVE_SPEAKING, DubStatus.ACTIVE_LISTENING)
+        }
+        if (settings.silenceSuppression && !silenceGate.shouldSend(rms, now)) return
+        session?.sendAudio(if (length == chunk.size) chunk else chunk.copyOf(length), isVoice)
+    }
+
+    /** The model streams silence between sentences, so only audible output counts as speaking. */
+    private fun onOutput(rms: Float) {
+        _outputRms.value = rms
+        val isVoice = rms >= OUTPUT_VOICE_RMS
+        val now = SystemClock.elapsedRealtime()
+        if (isVoice) {
+            player?.let { latencyMeter.totalMs(it.playoutDelayMs(), now) }?.let { _latency.value = it / 100 * 100 }
+            lastVoiceOutAt = now
+            _status.compareAndSet(DubStatus.ACTIVE_LISTENING, DubStatus.ACTIVE_SPEAKING)
+        }
+    }
+
+    /**
+     * Starts afresh because the video is somewhere else now. Everything about the old scene stops
+     * at once, and replies that still arrive for it are recognised by their epoch and dropped.
+     */
+    @Synchronized
+    fun resync(reason: String) {
+        val session = session ?: return
+        if (!isRunning.get() || isPaused.get() || _status.value == DubStatus.ERROR) return
+        lastResyncAt = SystemClock.elapsedRealtime()
+        epoch = session.resync()
+        player?.startEpoch(epoch)
+        synchronized(subtitles) {
+            subtitles.clear()
+            _subtitle.value = ""
+        }
+        latencyMeter.reset()
+        _latency.value = 0
+        Log.d(TAG, "Resync #$epoch: $reason, took ${SystemClock.elapsedRealtime() - lastResyncAt} ms")
+    }
+
+    /** Runs on the capture thread for every 20 ms of raw sound. */
+    private fun onSourceSlice(pcm: ByteArray, sampleRate: Int, channels: Int) {
+        if (pcm.any { it.toInt() != 0 }) {
+            heardSignal = true
+            if (_notice.value != null) handler.post(::checkBlockedSource)
+        }
+        if (!isRunning.get() || isPaused.get()) return
+        val now = SystemClock.elapsedRealtime()
+        val detector = cutDetector ?: CutDetector(sampleRate, channels).also { cutDetector = it }
+        val event = detector.onSlice(pcm, pcm.size, now) ?: return
+        // The player itself is the better witness, and a seek must not count twice.
+        val isKnown = mediaWatcher.isFollowing || now - lastResyncAt < SAME_JUMP_MS
+        when {
+            event == CutDetector.Event.HOLD && !isKnown -> player?.setHeld(true)
+            event == CutDetector.Event.JUMP && !isKnown -> resync("gap in the sound")
+            else -> player?.setHeld(false)
+        }
+    }
+
+    private fun checkBlockedSource() {
+        if (!isRunning.get()) return
+        val signal = heardSignal
+        heardSignal = false
+        val isBlocked = !isPaused.get() && blockedDetector.isBlocked(
+            hasSignal = signal,
+            appIsPlaying = mediaWatcher.isAnyAppPlaying(),
+            nowMs = SystemClock.elapsedRealtime()
+        )
+        if (isBlocked == (_notice.value != null)) return
+        Log.d(TAG, "Source blocked: $isBlocked")
+        _notice.value = if (isBlocked) DubNotice.NoSourceSound(mediaWatcher.playingAppName()) else null
+        // There is nothing to dub, so the user should at least hear the original.
+        if (isBlocked) player?.endDubbing() else if (isConnected) player?.beginDubbing()
+    }
+
+    private inner class SessionListener : GeminiLiveSession.Listener {
+        override fun onConnecting() {
+            isConnected = false
+            latencyMeter.reset()
+            setStatusUnlessPaused(DubStatus.CONNECTING)
+            // Repeated attempts must not postpone it, and a quick reconnect should not be heard.
+            if (!handler.hasCallbacks(endDubbingOnOutage)) {
+                handler.postDelayed(endDubbingOnOutage, OUTAGE_GRACE_MS)
             }
         }
-        geminiSession?.sendAudioChunk(chunk, length, rms)
+
+        override fun onReady() {
+            isConnected = true
+            handler.removeCallbacks(endDubbingOnOutage)
+            if (isRunning.get() && _notice.value == null) player?.beginDubbing()
+            setStatusUnlessPaused(DubStatus.ACTIVE_LISTENING)
+        }
+
+        override fun onAudio(pcm24k: ByteArray, epoch: Int) {
+            val player = player ?: return
+            if (isPaused.get() || epoch != this@AudioPipeline.epoch) return
+            val bytesPerMs = GeminiConstants.SAMPLE_RATE_OUT * 2 / 1_000
+            val frameBytes = bytesPerMs * JitterBuffer.FRAME_MS
+            val voiceAt = (0..pcm24k.size - frameBytes step frameBytes).filter { start ->
+                val frame = pcm24k.copyOfRange(start, start + frameBytes)
+                AudioUtils.calculateRms(frame, frameBytes) >= OUTPUT_VOICE_RMS
+            }.map { it / bytesPerMs }
+            latencyMeter.onReply(pcm24k.size / bytesPerMs, voiceAt, SystemClock.elapsedRealtime())
+            player.playChunk(pcm24k, epoch)
+        }
+
+        override fun onText(text: String, epoch: Int) {
+            if (isPaused.get()) return
+            synchronized(subtitles) {
+                if (epoch != this@AudioPipeline.epoch) return
+                _subtitle.value = subtitles.append(text, SystemClock.elapsedRealtime())
+            }
+        }
+
+        override fun onInterrupted() {
+            player?.flush()
+        }
+
+        override fun onFatal(failure: LiveFailure) {
+            player?.endDubbing()
+            _error.value = DubError.from(failure)
+            _status.value = DubStatus.ERROR
+        }
+    }
+
+    private fun setStatusUnlessPaused(status: DubStatus) {
+        if (isRunning.get() && !isPaused.get()) _status.value = status
     }
 
     fun pause() {
-        if (!isRunning.get() || isPaused.get()) return
-        Log.d("HamAva", "AudioPipeline: Pausing dubbing session")
-        isPaused.set(true)
+        if (!isRunning.get() || !isPaused.compareAndSet(false, true)) return
         player?.pause()
+        session?.suspendStreaming()
         _status.value = DubStatus.PAUSED
         _inputRms.value = 0f
         _outputRms.value = 0f
     }
 
     fun resume() {
-        if (!isRunning.get() || !isPaused.get()) return
-        Log.d("HamAva", "AudioPipeline: Resuming dubbing session")
-        isPaused.set(false)
+        if (!isRunning.get() || !isPaused.compareAndSet(true, false)) return
         player?.resume()
-        _status.value = DubStatus.ACTIVE_LISTENING
+        _status.value = DubStatus.CONNECTING
+        session?.resumeStreaming()
     }
 
     fun setOriginalVolume(volume: Float) {
-        settings = settings.copy(originalAudioVolume = volume)
         player?.setOriginalAudioVolume(volume)
-    }
-
-    fun setVolume(volume: Float) {
-        player?.setVolume(volume)
-    }
-
-    private fun emitError(error: DubError) {
-        pipelineScope.launch {
-            _errors.emit(error)
-        }
     }
 
     fun stop() {
         isRunning.set(false)
         isPaused.set(false)
+        handler.removeCallbacks(endDubbingOnOutage)
+        handler.removeCallbacks(watchSource)
+        mediaWatcher.stop()
         micCapture?.stop()
         micCapture = null
-
         systemCapture?.stop()
         systemCapture = null
-
-        geminiSession?.disconnect()
-        geminiSession = null
-
+        session?.close()
+        session = null
         player?.stop()
         player = null
-
         _status.value = DubStatus.IDLE
         _inputRms.value = 0f
         _outputRms.value = 0f
         _subtitle.value = ""
-        silentFramesCount = 0
+        _notice.value = null
     }
 
-    fun isActive(): Boolean = isRunning.get() && !isPaused.get()
-    fun isPaused(): Boolean = isPaused.get()
+    private companion object {
+        const val TAG = "HamAva"
+        const val OUTPUT_VOICE_RMS = 0.005f
+        const val SPEAKING_HOLD_MS = 900L
+        const val OUTAGE_GRACE_MS = 5_000L
+        const val SOURCE_CHECK_MS = 1_000L
+        const val SAME_JUMP_MS = 1_500L
+    }
 }

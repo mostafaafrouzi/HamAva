@@ -8,10 +8,10 @@ package com.afrouzi.hamava.ui.screens.settings
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.afrouzi.hamava.data.model.DubError
 import com.afrouzi.hamava.data.model.DubSettings
 import com.afrouzi.hamava.data.model.DubTone
 import com.afrouzi.hamava.domain.repository.SettingsRepositoryInterface
-import com.afrouzi.hamava.domain.usecase.ApiKeyValidationResult
 import com.afrouzi.hamava.domain.usecase.ValidateApiKeyUseCase
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,9 +36,12 @@ data class SettingsUiState(
     val proxyHostInput: String = "",
     val proxyPortInput: String = "",
     val validationStatus: ValidationStatus = ValidationStatus.IDLE,
-    val validationMessage: String = "",
+    val validationError: DubError? = null,
     val fallbackValidationStatus: ValidationStatus = ValidationStatus.IDLE,
-    val fallbackValidationMessage: String = ""
+    /** Null together with FAILED means no key was entered. */
+    val fallbackValidationError: DubError? = null,
+    val fallbackValidCount: Int = 0,
+    val fallbackTestedCount: Int = 0
 )
 
 @HiltViewModel
@@ -71,8 +74,7 @@ class SettingsViewModel @Inject constructor(
         _uiState.update {
             it.copy(
                 apiKeyInput = newKey,
-                validationStatus = ValidationStatus.IDLE,
-                validationMessage = ""
+                validationStatus = ValidationStatus.IDLE
             )
         }
     }
@@ -81,8 +83,7 @@ class SettingsViewModel @Inject constructor(
         _uiState.update {
             it.copy(
                 fallbackKeysInput = text,
-                fallbackValidationStatus = ValidationStatus.IDLE,
-                fallbackValidationMessage = ""
+                fallbackValidationStatus = ValidationStatus.IDLE
             )
         }
     }
@@ -107,10 +108,7 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun saveFallbackKeys() {
-        val keys = _uiState.value.fallbackKeysInput
-            .split("\n", ",")
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
+        val keys = typedFallbackKeys()
         viewModelScope.launch {
             settingsRepository.updateFallbackApiKeys(keys)
         }
@@ -169,90 +167,61 @@ class SettingsViewModel @Inject constructor(
 
     fun testConnection() {
         val key = _uiState.value.apiKeyInput.trim()
-        if (key.isBlank()) {
+        _uiState.update { it.copy(validationStatus = ValidationStatus.VALIDATING) }
+        viewModelScope.launch {
+            val error = validateApiKeyUseCase(key, settingsWithTypedProxy())
+            if (error == null) settingsRepository.updateApiKey(key)
             _uiState.update {
                 it.copy(
-                    validationStatus = ValidationStatus.FAILED,
-                    validationMessage = "Please enter an API key"
+                    validationStatus = if (error == null) ValidationStatus.SUCCESS else ValidationStatus.FAILED,
+                    validationError = error
                 )
-            }
-            return
-        }
-
-        _uiState.update { it.copy(validationStatus = ValidationStatus.VALIDATING) }
-
-        viewModelScope.launch {
-            when (val result = validateApiKeyUseCase(key)) {
-                is ApiKeyValidationResult.Valid -> {
-                    settingsRepository.updateApiKey(key)
-                    _uiState.update {
-                        it.copy(
-                            validationStatus = ValidationStatus.SUCCESS,
-                            validationMessage = "API Key is valid!"
-                        )
-                    }
-                }
-                is ApiKeyValidationResult.Invalid -> {
-                    _uiState.update {
-                        it.copy(
-                            validationStatus = ValidationStatus.FAILED,
-                            validationMessage = "Invalid API Key"
-                        )
-                    }
-                }
-                is ApiKeyValidationResult.NetworkFailure -> {
-                    _uiState.update {
-                        it.copy(
-                            validationStatus = ValidationStatus.FAILED,
-                            validationMessage = "Network error: ${result.error}"
-                        )
-                    }
-                }
             }
         }
     }
 
     fun testFallbackKeys() {
-        val keys = _uiState.value.fallbackKeysInput
-            .split("\n", ",")
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
+        val keys = typedFallbackKeys()
         if (keys.isEmpty()) {
             _uiState.update {
                 it.copy(
                     fallbackValidationStatus = ValidationStatus.FAILED,
-                    fallbackValidationMessage = "هیچ کلید پشتیبانی وارد نشده است"
+                    fallbackValidationError = null
                 )
             }
             return
         }
-
         _uiState.update { it.copy(fallbackValidationStatus = ValidationStatus.VALIDATING) }
-
         viewModelScope.launch {
-            var validCount = 0
-            for (key in keys) {
-                if (validateApiKeyUseCase(key) is ApiKeyValidationResult.Valid) {
-                    validCount++
-                }
-            }
-            if (validCount > 0) {
-                settingsRepository.updateFallbackApiKeys(keys)
-                _uiState.update {
-                    it.copy(
-                        fallbackValidationStatus = ValidationStatus.SUCCESS,
-                        fallbackValidationMessage = "$validCount کلید پشتیبان معتبر است"
-                    )
-                }
-            } else {
-                _uiState.update {
-                    it.copy(
-                        fallbackValidationStatus = ValidationStatus.FAILED,
-                        fallbackValidationMessage = "هیچ‌کدام از کلیدها معتبر نیستند"
-                    )
-                }
+            val settings = settingsWithTypedProxy()
+            // One at a time: the free tier refuses several sessions at once.
+            val errors = keys.map { validateApiKeyUseCase(it, settings) }
+            val validCount = errors.count { it == null }
+            if (validCount > 0) settingsRepository.updateFallbackApiKeys(keys)
+            _uiState.update {
+                it.copy(
+                    fallbackValidationStatus =
+                        if (validCount > 0) ValidationStatus.SUCCESS else ValidationStatus.FAILED,
+                    fallbackValidationError = errors.firstOrNull { error -> error != null },
+                    fallbackValidCount = validCount,
+                    fallbackTestedCount = keys.size
+                )
             }
         }
+    }
+
+    private fun typedFallbackKeys(): List<String> = _uiState.value.fallbackKeysInput
+        .split("\n", ",")
+        .map { it.trim() }
+        .filter { it.isNotBlank() }
+
+    /** Tests use the proxy on screen, so it can be tried before it is saved. */
+    private fun settingsWithTypedProxy(): DubSettings = _uiState.value.run {
+        settings.copy(
+            proxyType = proxyTypeInput,
+            proxyHost = proxyHostInput.trim(),
+            proxyPort = proxyPortInput.toIntOrNull() ?: 0
+        )
     }
 
     fun selectModel(model: String) {

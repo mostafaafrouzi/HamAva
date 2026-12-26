@@ -66,13 +66,13 @@ data class GeminiVoice(
 }
 
 object GeminiConstants {
-    const val DEFAULT_MODEL = "models/gemini-3.5-live-translate-preview"
-    const val FALLBACK_MODEL = "models/gemini-3.8-live"
+    const val DEFAULT_MODEL = "models/gemini-4-live-translate"
+    const val PREVIOUS_DEFAULT_MODEL = "models/gemini-3.5-live-translate-preview"
 
+    /** Only live-translate models: conversational Live models connect but do not dub. */
     val AVAILABLE_MODELS = listOf(
-        DEFAULT_MODEL to "Gemini 3.5 Live Translate (مخصوص ترجمه همزمان)",
-        FALLBACK_MODEL to "Gemini 3.8 Live (مدل چندمنظوره)",
-        "models/gemini-3.1-flash-live-preview" to "Gemini 3.1 Flash Live"
+        DEFAULT_MODEL to "Gemini 4 Live Translate",
+        PREVIOUS_DEFAULT_MODEL to "Gemini 3.5 Live Translate"
     )
 
     const val LIVE_API_WS_URL =
@@ -80,13 +80,10 @@ object GeminiConstants {
 
     const val SAMPLE_RATE_IN = 16000
     const val SAMPLE_RATE_OUT = 24000
-    const val CHUNK_MS_NORMAL = 160
-    const val CHUNK_MS_LOW_LATENCY = 100 // 100ms ultra low latency streaming
-    const val CHUNK_BYTES_NORMAL = (SAMPLE_RATE_IN * 2 * CHUNK_MS_NORMAL) / 1000 // 5120 bytes
-    const val CHUNK_BYTES_LOW_LATENCY = (SAMPLE_RATE_IN * 2 * CHUNK_MS_LOW_LATENCY) / 1000 // 3200 bytes
 
-    const val CHUNK_MS = CHUNK_MS_LOW_LATENCY
-    const val CHUNK_BYTES = CHUNK_BYTES_LOW_LATENCY
+    /** The chunk length Google recommends for live translation. */
+    const val CHUNK_MS = 100
+    const val CHUNK_BYTES = (SAMPLE_RATE_IN * 2 * CHUNK_MS) / 1000
 }
 
 data class DubSettings(
